@@ -1,0 +1,62 @@
+# ---------------------------------------------------------------------------
+# SECRETS — never commit
+# ---------------------------------------------------------------------------
+# A plaintext SSH password lived at the repo root during this work.
+# SSH key auth replaced it; the file should be deleted, not committed.
+password-of:*
+*password*
+*credentials*
+id_ed25519*
+id_rsa*
+*.pem
+*.key
+
+# ---------------------------------------------------------------------------
+# Large binary artifacts — regenerate or re-download, never version
+# ---------------------------------------------------------------------------
+# restore/ = Google factory + OTA images (~10 GB). Re-fetch from
+#   https://developers.google.com/android/images  (see docs/04-restore.md)
+restore/
+# built/   = kernel images produced by the build (~120 MB). Rebuild with
+#   scripts/build-pipeline.sh (see docs/02-kernel-build.md)
+built/
+
+*.img
+*.zip
+*.apk
+*.bin
+*.gz
+*.lz4
+*.tar
+
+# ---------------------------------------------------------------------------
+# Kernel / Bazel build output (only present if the tree is checked out here)
+# ---------------------------------------------------------------------------
+out/
+bazel-*
+.repo/
+shusky-kernel/
+
+# ---------------------------------------------------------------------------
+# Logs and scratch
+# ---------------------------------------------------------------------------
+*.log
+sync.done
+sync.failed
+sync.aborted
+chain.done
+chain.failed
+verify.pass
+verify.fail
+
+# ---------------------------------------------------------------------------
+# OS / editor
+# ---------------------------------------------------------------------------
+.DS_Store
+._*
+.Spotlight-V100
+.Trashes
+*.swp
+*~
+.idea/
+.vscode/

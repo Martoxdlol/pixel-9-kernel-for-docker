@@ -1,0 +1,324 @@
+# Lessons learned
+
+Everything here was learned the hard way, by reading the actual tree or the actual device rather than documentation. Each entry states the trap, the evidence, and the fix.
+
+The recurring meta-lesson, stated once: **AOSP's public documentation and reasonable inference were both wrong repeatedly. Only the synced tree and the live device were reliable.** Three separate confident conclusions in this project turned out to be wrong, and each was caught only by going back to the source.
+
+---
+
+## A. Traps that silently produce a wrong result
+
+These are the dangerous ones. They don't error — they succeed and give you something useless.
+
+### A1. `--use_prebuilt_gki=true` is the default: your kernel config is silently discarded ⚠️ worst trap
+
+`private/devices/google/common/device.bazelrc` line 14 applies to **every** build:
+
+```
+build --action_env=KLEAF_DOWNLOAD_BUILD_NUMBER_MAP="gki_prebuilts=13202960,…"
+build --use_prebuilt_gki=true
+build --use_signed_prebuilts=true
+```
+
+Run `./build_shusky.sh` as AOSP documents and the GKI kernel is **downloaded as a prebuilt binary from build 13202960**. Every defconfig change is ignored. The build succeeds. You flash a stock kernel and nothing in the log tells you. This is why the GKI targets are named `kernel_aarch64_download_or_build`.
+
+**Fix** — `device.bazelrc` already defines the override (lines 48–50):
+
+```
+--config=use_source_tree_aosp   # = --kernel_package=@//aosp
+                                #   --use_prebuilt_gki=false
+                                #   --use_signed_prebuilts=false
+```
+
+**Detection**: never trust the defconfig. Extract the config from the built kernel binary (§C1).
+
+### A2. `build_shusky.sh` silently ignores any flag you pass it
+
+```bash
+exec tools/bazel run --config=stamp --config=shusky TARGET "$@"
+```
+
+`"$@"` lands **after** the target, where bazel treats it as an argument to the run target, not a build flag. `./build_shusky.sh --config=no_download_gki_fips140` is accepted and does nothing.
+
+**Fix**: invoke `tools/bazel` directly with all flags **before** the target.
+
+### A3. `repo sync -c --no-tags` is overridden by the clone-bundle bootstrap
+
+`repo` bootstraps large projects from a `clone.bundle`, which contains **all branches and all tags** regardless of `-c --no-tags`. Observed fetch:
+
+```
+git fetch --quiet .../clone.bundle +refs/heads/*:refs/remotes/aosp/* +refs/tags/*:refs/tags/*
+```
+
+For `platform/prebuilts/clang/host/linux-x86` that bundle was **64 GB**, unpacking toward another 64 GB — **128 GB peak** for one prebuilt repo. It consumed 180 GB of disk and would have failed anyway.
+
+**Fix**: `repo sync --no-clone-bundle -c --no-tags`. The single-branch fetch was ~16–20 GB instead of 128 GB. Note `repo sync` has **no `--depth`** flag (only `repo init` does).
+
+**Also**: run a disk guard during any large sync — see `scripts/diskguard.sh`. On a personal machine, filling the root filesystem is a worse outcome than a failed build.
+
+### A4. `//common` is an alias package, not a kernel tree
+
+`private/devices/google/shusky/BUILD.bazel` declares `base_kernel = "//common:kernel_aarch64"`, which strongly implies a `common/` source tree. There is a top-level `common/` directory. **It contains three symlinks and no source:**
+
+```
+common/BUILD.bazel            -> ../private/devices/google/common/kleaf/common.BUILD.bazel
+common/build.config.constants -> ../aosp/build.config.constants
+common/modules.bzl            -> ../aosp/modules.bzl
+```
+
+`repo list` shows exactly one kernel project: `aosp : kernel/common`. And `common/BUILD.bazel` says so itself:
+
+> *"Defines kernel targets which are aliases of real kernel targets from the kernel package selected by `--kernel_package=<package>`."*
+
+```python
+_KERNEL_PACKAGES = ["@//aosp", "@//aosp-staging"]
+string_flag(name = "kernel_package", build_setting_default = "@//aosp")
+```
+
+**The GKI source is `aosp/`.** Edit `aosp/arch/arm64/configs/gki_defconfig`.
+
+I concluded the opposite mid-project and documented it confidently. The tell that should have caught it sooner: `du -sh common` returned **4.0K**.
+
+### A5. AOSP's documented build script and target do not exist
+
+[Build Pixel kernels](https://source.android.com/docs/setup/build/building-pixel-kernels) states `build_shiba.sh` and `//private/devices/google/shiba:shiba_dist`, output in `out/shiba/dist`. None exist. Reality:
+
+| Documented | Actual |
+|---|---|
+| `build_shiba.sh` | `build_shusky.sh` |
+| `//…/shiba:shiba_dist` | `//private/devices/google/shusky:zuma_shusky_dist` (an `alias` to `:dist`) |
+| `out/shiba/dist` | `out/shusky/dist` |
+
+There is no per-device kernel package at all — `private/devices/google/` contains `shusky/`, never `shiba/` or `husky/`.
+
+### A6. `shiba` vs `shusky` is not an inconsistency
+
+- `shiba` = the device (Pixel 8). `husky` = Pixel 8 Pro.
+- `shusky` = **shi**ba + h**usky**, the shared kernel tree. Not a device.
+
+One build emits 19 device-tree overlays covering both phones (nine `zuma-shiba-*.dtbo`, nine `zuma-husky-*.dtbo`, plus the `ripcurrent` reference board) into a single `dtbo.img`; the bootloader selects one at boot from the hardware ID. `ro.boot.hardware.revision = MP1.0` → `zuma-shiba-mp.dtbo`.
+
+Similarly the bootloader self-reports as `ripcurrent-16.4-…` — `ripcurrent` is the `zuma` reference board, used for both phones. The factory zip's `bootloader-shiba-ripcurrent-16.4-….img` carries both names for that reason.
+
+---
+
+## B. Traps that fail loudly (but confusingly)
+
+### B1. Kleaf rejects any defconfig that isn't `savedefconfig`-canonical
+
+```
+ERROR: savedefconfig does not match aosp/arch/arm64/configs/gki_defconfig
+```
+
+`build/kernel/_setup_env.sh:285-299` generates `.config`, runs `make savedefconfig`, and diffs the result against your checked-in defconfig. **Appending options at the end always fails** — savedefconfig emits them in Kconfig order.
+
+Kleaf documents `tools/bazel run <kernel_build>_config -- savedefconfig` to fix this, but **that target fails the same check first** — a catch-22.
+
+**Fix**: the check prints `diff -u <yours> <canonical>` to stderr, so the canonical form is *inside the error output*. Extract that hunk and apply it:
+
+```bash
+tools/bazel build --config=stamp --config=use_source_tree_aosp \
+  //aosp:kernel_aarch64_config > /tmp/cfg.log 2>&1
+awk '/^--- .*gki_defconfig/{if(!s){f=1;s=1}} /^ERROR: savedefconfig does not match/{f=0} f' \
+  /tmp/cfg.log > /tmp/defconfig.patch
+patch aosp/arch/arm64/configs/gki_defconfig < /tmp/defconfig.patch
+```
+
+The resulting file is saved here as `reference/gki_defconfig.docker.canonical` — start from it and skip this entirely.
+
+### B2. `fastboot --disable-verity` fails on a perfectly valid vbmeta
+
+```
+fastboot: error: Failed to find AVB_MAGIC at offset: 0
+```
+
+The file *does* begin with `AVB0` (verified with `xxd`). fastboot 37.0.0 on macOS reports this spuriously.
+
+**Fix**: patch the AVB flags field yourself. It's a big-endian `uint32` at **offset 120** of the vbmeta header; `1` = `HASHTREE_DISABLED`, `2` = `VERIFICATION_DISABLED`, so write `3`. Exactly one byte changes (offset 123). See `scripts/patch-vbmeta-noverity.sh`.
+
+---
+
+## C. Verification discipline
+
+### C1. Verify the artifact you flash, not the source you edited
+
+A correct defconfig can coexist with a stock kernel binary (§A1). The only trustworthy check reads the config **embedded in the built kernel** (`CONFIG_IKCONFIG=y`):
+
+```bash
+aosp/scripts/extract-ikconfig out/shusky/dist/Image | grep CONFIG_PID_NS
+```
+
+Full chain of custody used here:
+
+1. `extract-ikconfig(Image)` → all 11 required flags `=y` (7,609-line config)
+2. `lz4 -d Image.lz4` → **sha256 identical** to `Image`
+3. `cmp -n <size> -i 4096:0 boot.img Image.lz4` → **byte-identical** payload
+
+So the flashed `boot.img` provably contains the verified kernel. Note `extract-ikconfig` on `boot.img` directly yields **0 lines**, because the kernel inside is lz4-compressed and system `lz4` may be absent — the tree ships one at `prebuilts/kernel-build-tools/linux-x86/bin/lz4`.
+
+### C2. After canonicalization, your flags may vanish from the defconfig — correctly
+
+`savedefconfig` omits anything already at its Kconfig default. Once `# CONFIG_PID_NS is not set` is deleted, `PID_NS` defaults to `y` under `NAMESPACES=y`, so it disappears from the file. Same for `IPC_NS` under `SYSVIPC=y`.
+
+**A defconfig grep for `CONFIG_PID_NS=y` therefore reports failure on a perfectly good config.** Verify the *generated* `.config` (`bazel-bin/aosp/kernel_aarch64_config/out_dir/.config`) and the built binary instead. Our canonical defconfig adds 19 lines for 21 requested flags — the two "missing" ones are these defaults.
+
+### C3. `/proc/self/ns/` is the fastest Docker-capability probe
+
+No root needed, no config file:
+
+```bash
+adb shell ls /proc/self/ns/
+```
+
+Stock Pixel 8 returned `cgroup mnt net time time_for_children uts` — **no `pid`, no `ipc`, no `user`**. That is the kernel confirming at runtime that Docker cannot work, independent of any config file.
+
+### C4. Kernel gaps are not all created equal
+
+Check dependencies before assuming a flag can just be flipped:
+
+- `IPC_NS` cannot be enabled alone — it depends on `SYSVIPC`, which Android disables outright. Both are needed.
+- `NETFILTER_XT_MATCH_IPVS` requires `IP_VS`.
+- `POSIX_MQUEUE` was `=y` in the upstream `android14-6.1` GKI defconfig but **off on the actual device** — the Pixel build overrides it. Always read the device, not upstream.
+
+### C5. A defconfig's silence is not a "no"
+
+Defconfigs record only deviations from Kconfig defaults. `<absent>` may mean enabled-by-default. On the stock device, of the 11 required flags only `PID_NS` was explicitly `# is not set`; the other ten were simply absent — some genuinely off, some default-off. `/proc/config.gz` (`CONFIG_IKCONFIG_PROC=y` on Pixel) resolves it definitively.
+
+---
+
+## D. Device and flashing lessons
+
+### D1. This device has no A/B rollback safety net
+
+`fastboot getvar all` showed:
+
+```
+slot-unbootable:a: yes      slot-fastboot-ok:a: no
+is-logical:vendor_dlkm_b: yes     (no _a logical partitions exist at all)
+```
+
+The standard "flash to the inactive slot and switch back on failure" strategy is **unavailable**. A downloaded factory image is the only recovery. Never `--set-active=a` — it would leave no bootable slot.
+
+### D2. Why soft-bricks here are always recoverable
+
+The work touches only `boot`, `dtbo`, `vendor_kernel_boot`, `vendor_dlkm`, `system_dlkm`, `init_boot`, `vbmeta`. **None affect the bootloader's ability to enter fastboot**, which lives in `abl`/`bl1`/`pbl`. A true hard brick requires corrupting those, and nothing here writes them. This is the fact that makes the whole project safe to attempt.
+
+### D3. dm-verity must be disabled when replacing `vendor_dlkm`/`system_dlkm`
+
+Custom-built images cannot match the hashtree descriptors in the stock `vbmeta`, and `veritymode=enforcing` then refuses to mount them. Disabling verity via the top-level vbmeta flag covers all partitions.
+
+### D4. Flash logical partitions *before* the kernel
+
+`fastboot reboot fastboot` boots **fastbootd**, a userspace service that runs on the *currently installed* kernel. Flash `vendor_dlkm`/`system_dlkm` first, while the known-good stock kernel is still in place; only then return to the bootloader for `boot`/`dtbo`/`vendor_kernel_boot`. Doing it the other way risks needing fastbootd from a kernel that may not boot.
+
+Correct order:
+
+```
+1. fastboot reboot fastboot          # fastbootd on STOCK kernel
+2. flash vendor_dlkm, system_dlkm    # logical partitions, auto-resized
+3. fastboot reboot bootloader
+4. flash vbmeta (verity off), boot, dtbo, vendor_kernel_boot
+5. fastboot reboot
+```
+
+### D5. Unlocking wipes `/data`, which disables USB debugging
+
+After `fastboot flashing unlock` — or any wiping restore — the device boots to the setup wizard with USB debugging **off**. `adb devices` may still list the device while `adb shell` returns `error: closed`. Everything downstream (verification, root, Docker) is blocked until Developer options and USB debugging are re-enabled by hand. Plan for this; it cannot be automated.
+
+### D6. The published GKI source lags the shipped kernel
+
+`aosp/` is pinned at **6.1.124, HEAD dated 2025-03-15**; the device shipped **6.1.145**. Google builds shipping GKI separately and injects it as the prebuilt from §A1, so in-manifest source is ~21 stable releases behind. Building from source **downgrades** the patchlevel. Acceptable: same `android14` KMI, and every vendor module is rebuilt against it (`vermagic: 6.1.124-android14-11`). There is no newer shiba GKI source.
+
+### D7. Kernel source for a device may simply not exist
+
+`kernel/devices/google/shusky` has branches only up to `android-gs-shusky-6.1-android16`. **No Android 17 branch.** Android 17's GKI is 6.18, and the only Tensor Android 17 branch published is `gs-android17-6.18-gs101` (Pixel 6). Taking the Android 17 OTA on this device would make a custom kernel impossible. Always check before updating:
+
+```bash
+curl -s "https://android.googlesource.com/kernel/devices/google/shusky/+refs?format=TEXT" | grep -i android17
+```
+
+### D8. Prebuilt `.ko` files break when you change the kernel ABI
+
+The `dist` target pulls `@gki_prebuilt_fips140//fips140.ko`, enabled by default via `--download_prebuilt_gki_fips140=true`. Built against the *unmodified* GKI ABI, it will refuse to load once struct layouts change. Disable with `--config=no_download_gki_fips140`. It provides FIPS 140-3 certified crypto for compliance only; in-kernel crypto is unaffected.
+
+Do not confuse it with `ufs-pixel-fips140.ko`, a different module built from source that legitimately remains.
+
+### D9. KMI strict mode is computed, not a flag — and it may not fire
+
+There is **no `--nokmi_symbol_list_strict_mode`** (an earlier draft of these notes invented one). In `common_kernels.bzl`:
+
+```python
+aarch64_trim_and_check = bool(aarch64_kmi_symbol_list) or len(aarch64_additional_kmi_symbol_lists) > 0
+"trim_nonlisted_kmi":          aarch64_trim_and_check,
+"kmi_symbol_list_strict_mode": aarch64_trim_and_check,
+```
+
+Derived from whether `aosp/android/abi_gki_aarch64*` exists — it does, so both are active. But `:dist` does **not** depend on `:kernel_abi`, so no full ABI/STG comparison runs. In practice the strict check **passed**: we only *added* configs, and trimming removes newly-exported-but-unlisted symbols, so the KMI still matched. If it ever fails, set `kmi_symbol_list_strict_mode: False` at both occurrences in `common_kernels.bzl` rather than deleting the symbol lists (which would also disable trimming).
+
+### D10. Verify the factory image matches the device before trusting it
+
+Google's filename hash is the **first 8 hex characters of the file's SHA-256**, which cross-confirms checksums scraped from the download page. Independently, the zip's `bootloader-shiba-ripcurrent-16.4-14097582.img` and `radio-shiba-g5300i-250909-251024-b-14326967.img` filenames matched the device's `version-bootloader` and `version-baseband` exactly.
+
+The listing page needs a consent cookie or you get a 75 KB shell instead of the real 1.2 MB page:
+
+```bash
+curl -sL -b 'devsite_wall_acks=nexus-image-tos' \
+  'https://developers.google.com/android/images?hl=en'
+```
+
+---
+
+## E. Tooling gotchas that cost real time
+
+### E1. zsh does not word-split unquoted variables
+
+```bash
+SET="a.img b.img"
+shasum -a 256 $SET      # zsh: ONE argument "a.img b.img" → file-not-found
+```
+
+This silently broke two verification loops, producing an alarming `RE-COPY NEEDED` / `FAIL` for files that were actually byte-identical. **Wrap such scripts in `bash -c`**, or use `${=SET}` / arrays. Beware: a verification script that fails *because of its own quoting bug* is worse than no check, because it erodes trust in real results.
+
+### E2. macOS `rsync` is ancient and lacks `--info=`
+
+Use tar over ssh instead:
+
+```bash
+ssh host 'tar -C /src -cf - .' | tar -xf -
+```
+
+Expect benign `file changed as we read it` warnings if anything writes concurrently — confirm with checksums rather than assuming corruption.
+
+### E3. Detach long remote jobs properly, and mind the completion marker
+
+`nohup setsid ./job.sh </dev/null >/dev/null 2>&1 &` survives SSH drops. The SSH client may still hang until timeout; the job survives regardless.
+
+A wrapper that ends with `touch done.marker` will fire that marker **even on failure** unless guarded — and downstream stages then proceed on a broken build. Two related bugs bit here:
+
+```bash
+# wrong: marker written regardless of outcome
+cmd; touch chain.done
+# right:
+cmd; rc=$?; [ $rc -eq 0 ] && touch chain.done || touch chain.failed
+```
+
+And when killing a stalled pipeline, **kill the wrapper before the worker** — otherwise the wrapper proceeds to its `touch done.marker` and falsely signals success.
+
+### E4. `curl` progress output floods logs
+
+Use `-sS` or `--no-progress-meter` in any command whose output you'll read. One un-silenced 3.5 GB download produced thousands of progress lines.
+
+---
+
+## F. What was cheap and what was expensive
+
+| Phase | Wall time | Note |
+|---|---|---|
+| Device survey + gap analysis | ~15 min | `/proc/config.gz` is world-readable; no root needed |
+| Restore image staging | ~12 min | do this **first** |
+| `repo sync` | **~1 h 50 m** | ~50 min wasted on the 64 GB clone bundle (§A3) |
+| Config canonicalization fight | ~10 min | 2 failed attempts |
+| **Kernel compile** | **~5 min** | Ryzen 7 7700X, 16 threads — far cheaper than expected |
+| Flash + boot | ~5 min | |
+
+The build everyone fears was the cheapest step. **Time went to the source sync and to build-system traps, not compilation.** Optimize for that: use `--no-clone-bundle`, and verify the built artifact early so a wasted cycle costs 5 minutes instead of an hour.
