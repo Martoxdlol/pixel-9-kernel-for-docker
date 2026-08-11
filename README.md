@@ -24,6 +24,7 @@ PID1=sh kernel=6.1.124-android14-11
 | **Docker 29.7.2 daemon running, real containers** | ✅ [docs/05-docker-userland.md](docs/05-docker-userland.md) |
 | Survives reboot unattended | ✅ verified twice |
 | `docker` usable as plain shell user | ✅ |
+| **Remote access over SSH** (Dropbear, key-only, port 8022) | ✅ [docs/06-remote-ssh.md](docs/06-remote-ssh.md) |
 
 Real containerization, proven: container `PID 1 = sh` in `pid:[4026536998]` vs host `init` in `pid:[4026531836]`, both on the phone's own kernel.
 
@@ -65,6 +66,7 @@ docs/
   03-flashing.md           the exact flash sequence performed, incl. dm-verity
   04-restore.md            restore-to-stock plan, 5 tiers
   05-docker-userland.md    root, dockerd, and the 6 Android-specific fixes
+  06-remote-ssh.md         Dropbear build + the authorized_keys path problem
 scripts/
   apply-docker-configs.sh  patch the GKI defconfig (idempotent, self-checking)
   build-pipeline.sh        gated build: config → verify → compile
@@ -74,7 +76,7 @@ scripts/
   patch-run-paths.py       redirect hardcoded /run/* in Docker binaries to /tmp/*
   diskguard.sh             abort a runaway sync before it fills the disk
   device/
-    service.sh             Magisk late_start: SELinux, tmpfs dirs, start dockerd
+    service.sh             Magisk late_start: SELinux, tmpfs dirs, dockerd + sshd
     docker                 /system/bin/docker wrapper (escalates, quotes args)
     dockerenv              env shim: socket + CA bundle
 reference/
@@ -136,6 +138,16 @@ adb push docker/. /data/local/tmp/dockerbin/
 # 4. prove it
 adb shell docker run --rm --net=host hello-world
 ```
+
+### Use it remotely
+
+```bash
+ssh pixelphone 'docker run --rm --net=host alpine uname -rm'
+# 6.1.124-android14-11 aarch64
+```
+
+Dropbear on port 8022, key-only auth, autostarted by the same Magisk module.
+Build and setup: [docs/06-remote-ssh.md](docs/06-remote-ssh.md).
 
 ### Restore to stock
 

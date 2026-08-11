@@ -1,8 +1,8 @@
 # Current status
 
-**Last updated:** 2026-08-11, after Docker was verified running natively and surviving reboots.
+**Last updated:** 2026-08-11, after Docker and remote SSH were verified working and surviving reboots.
 
-**Project goal achieved.** Docker 29.7.2 runs natively on the Pixel 8 with real containers on the phone's own kernel.
+**Project goal achieved.** Docker 29.7.2 runs natively on the Pixel 8 with real containers on the phone's own kernel, and is driveable remotely over SSH.
 
 ---
 
@@ -24,6 +24,8 @@
 | Survives reboot unattended | verified twice — DNS, autostart, SELinux, images all persist |
 | `docker` as plain shell user | `server=29.7.2 client=29.7.2` with no `su` typed |
 | Auto-OTA disabled | `ota_disable_automatic_update` → `1` |
+| **SSH server** | Dropbear 2026.94, port 8022, key-only, autostarts |
+| **Docker driven remotely over SSH** | verified after reboot, no adb/cable |
 
 ### The decisive before/after
 
@@ -66,10 +68,14 @@ custom 6.1.124   /proc/self/ns/ = cgroup ipc mnt net pid pid_for_children
 | On-device Docker | binaries `/data/docker/bin`, data `/data/docker/data`, socket `/data/docker/docker.sock` |
 | On-device persistence | Magisk module `/data/adb/modules/dockerhost` |
 | Daemon log | `/data/docker/dockerd.log` |
+| SSH | `/data/ssh` (binary, host key, master authorized_keys), log `/data/ssh/dropbear.log` |
+| SSH runtime keys | `/debug_ramdisk/ssh/authorized_keys` — tmpfs, recreated each boot |
+| Phone IP | `192.168.68.67` (DHCP — set a static lease), alias `pixelphone` |
 
 ### Quick health check
 
 ```bash
+ssh pixelphone 'docker run --rm --net=host alpine uname -rm'
 adb shell docker version --format '{{.Server.Version}}'
 adb shell docker run --rm --net=host alpine uname -rm
 adb shell /debug_ramdisk/su -c 'getenforce; pgrep -x dockerd >/dev/null && echo dockerd running'

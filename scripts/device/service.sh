@@ -1,5 +1,6 @@
 #!/system/bin/sh
-# Native Docker on Pixel 8 (shiba) - boot setup. Magisk late_start service, root.
+# Native Docker + SSH on Pixel 8 (shiba) - boot setup.
+# Magisk late_start service, runs as root.
 i=0
 while [ "$(getprop sys.boot_completed)" != "1" ] && [ $i -lt 120 ]; do sleep 2; i=$((i+1)); done
 sleep 5
@@ -29,3 +30,22 @@ nohup /data/docker/bin/dockerd \
   --bridge=none \
   --storage-driver vfs \
   >> /data/docker/dockerd.log 2>&1 &
+
+# ---- SSH (dropbear, key-only) -------------------------------------------
+# Dropbear refuses an authorized_keys path whose parents are not root-owned and
+# group/other-unwritable. Android's /data is system:system drwxrwx--x, so the
+# runtime copy lives under /debug_ramdisk (root:root drwx--x--x). That is tmpfs,
+# so it must be recreated every boot from the persistent copy in /data/ssh.
+if [ -x /data/ssh/bin/dropbear ]; then
+  mkdir -p /debug_ramdisk/ssh
+  cp /data/ssh/authorized_keys /debug_ramdisk/ssh/authorized_keys
+  chown -R 0:0 /debug_ramdisk/ssh
+  chmod 700 /debug_ramdisk/ssh
+  chmod 600 /debug_ramdisk/ssh/authorized_keys
+  /data/ssh/bin/dropbear \
+    -p 8022 \
+    -r /data/ssh/dropbear_ed25519_host_key \
+    -D /debug_ramdisk/ssh \
+    -P /data/ssh/dropbear.pid \
+    >> /data/ssh/dropbear.log 2>&1 &
+fi

@@ -374,7 +374,48 @@ Reusing coordinates from an earlier screen turned on Magisk's "Restrict root cap
 
 ---
 
-## G. What was cheap and what was expensive
+## G. Cross-compiling for Android (Dropbear/SSH)
+
+### G1. Do not link statically against bionic
+
+`LDFLAGS="-static -fPIE -pie"` builds and links without complaint, then the binary dies instantly with **`Segmentation fault`**. Static linking against bionic is not a supported configuration. Link **dynamically** — Android binaries normally use the on-device bionic via `interpreter /system/bin/linker64`, and the NDK does this by default.
+
+### G2. `configure` bakes `LDFLAGS` into the Makefile
+
+Changing the environment and re-running `make` is **not enough**. After switching away from `-static`, `file` still reported `static-pie linked` because the flags were captured in the generated `Makefile` at configure time. Re-run `configure`.
+
+Corollary: after any toolchain/flag change, check what you actually produced (`file`, `ldd`, `strings`) rather than trusting that the build "picked it up".
+
+### G3. bionic has no `crypt()`
+
+Dropbear fails to compile with `DROPBEAR_SVR_PASSWORD_AUTH requires crypt()`. Turn password auth off in `localoptions.h`. This is a **feature**: it makes key-only authentication a property of the binary rather than a setting someone can flip.
+
+### G4. Dropbear validates the *entire parent chain* of `authorized_keys`
+
+```
+/data must be owned by user or root, and not writable by group or others
+```
+
+Every directory from the key file up to `/` must be root-owned (or owned by the login user) and not group/other writable. On Android:
+
+| Path | Owner | Mode | |
+|---|---|---|---|
+| `/` | root:root | `drwxr-xr-x` | ✅ |
+| `/data` | **system:system** | `drwxrwx--x` | ❌ |
+| `/tmp` | **shell:shell** | `drwxrwx--x` | ❌ |
+| `/debug_ramdisk` | root:root | `drwx--x--x` | ✅ |
+
+**Nothing under `/data` can ever satisfy this**, no matter how you chmod the leaf directory — the parent disqualifies it. `/debug_ramdisk` is the only writable root-owned directory directly under `/`, and it is tmpfs, so the file must be recreated from a persistent copy on every boot.
+
+Newer Dropbear has **`-D <dir>`** to relocate `authorized_keys`, so no source patching is needed — but check for it before assuming you must patch.
+
+### G5. A missing flag looks like a crash
+
+Dropbear compiled without syslog has **no `-E`**. Passing it makes Dropbear print its usage and exit — in a log tail that reads as a crash, not as "bad argument". When a daemon dies instantly and the log ends in usage text, suspect an unsupported option before suspecting the binary.
+
+---
+
+## H. What was cheap and what was expensive
 
 | Phase | Wall time | Note |
 |---|---|---|
