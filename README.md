@@ -72,6 +72,7 @@ scripts/
   build-pipeline.sh        gated build: config → verify → compile
   verify-build.sh          prove the BUILT kernel contains the flags
   flash-custom-kernel.sh   the flash sequence, in the safe order
+  restore-tier1.sh         back to stock system partitions, keeps userdata
   patch-vbmeta-noverity.sh disable dm-verity by patching one AVB byte
   patch-run-paths.py       redirect hardcoded /run/* in Docker binaries to /tmp/*
   diskguard.sh             abort a runaway sync before it fills the disk
@@ -152,16 +153,10 @@ Build and setup: [docs/06-remote-ssh.md](docs/06-remote-ssh.md).
 ### Restore to stock
 
 ```bash
-# Tier 1, fastest, keeps data — see docs/04-restore.md for tiers 2-5
-cd restore/stock && fastboot --set-active=b
-fastboot flash boot boot.img && fastboot flash dtbo dtbo.img
-fastboot flash vendor_kernel_boot vendor_kernel_boot.img
-fastboot flash init_boot init_boot.img
-fastboot reboot fastboot
-fastboot flash vendor_dlkm vendor_dlkm.img
-fastboot flash system_dlkm system_dlkm.img
-fastboot reboot
+scripts/restore-tier1.sh            # keeps data; see docs/04-restore.md for tiers 2-5
 ```
+
+Tier 1 must reflash the **stock `vbmeta`** (the device runs one with verity disabled) *together with* the stock `vendor_dlkm`/`system_dlkm` — stock verity against custom modules will not boot. It does **not** remove `/data/docker`, `/data/ssh` or the Magisk module; those need Tier 3 or manual deletion.
 
 ---
 

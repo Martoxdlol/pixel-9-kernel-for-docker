@@ -126,6 +126,7 @@ cd /Users/tomas/projects/pixel-server/restore/stock
 fastboot devices -l
 fastboot --set-active=b                      # never 'a'
 
+fastboot flash vbmeta              vbmeta.img             # re-enables dm-verity
 fastboot flash boot                boot.img
 fastboot flash dtbo                dtbo.img
 fastboot flash vendor_kernel_boot  vendor_kernel_boot.img
@@ -136,6 +137,12 @@ fastboot flash vendor_dlkm         vendor_dlkm.img
 fastboot flash system_dlkm         system_dlkm.img
 fastboot reboot
 ```
+
+**`vbmeta` must be reflashed and must be the *stock* image**, not `built/vbmeta_noverity.img`. The device currently runs a vbmeta with `flags=3` (`HASHTREE_DISABLED|VERIFICATION_DISABLED`), set to allow our custom `vendor_dlkm`/`system_dlkm` ([03-flashing.md](03-flashing.md) §4). Flashing the stock `vbmeta.img` restores verity — and it must be flashed **together with** the stock `vendor_dlkm`/`system_dlkm` above, since verity will then be enforced against their hashes.
+
+Order matters: flash `vbmeta` before rebooting into `fastbootd`, and do the logical partitions in the same session. A device left with stock verity but custom `vendor_dlkm` will not boot.
+
+**What Tier 1 does *not* undo:** the Magisk module at `/data/adb/modules/dockerhost`, `/data/docker`, and `/data/ssh` all live in userdata and survive. They become inert once `init_boot` is stock (no Magisk, so no `service.sh`, no magic mount), but they still occupy space. Remove them by hand, or use Tier 3 which wipes userdata.
 
 If this restores boot, you are done — SELinux returns to enforcing and the stock kernel is back.
 
@@ -241,8 +248,24 @@ The bootloader stays unlocked after any restore (that is intentional — it keep
 | Stock partition images pre-extracted for Tier 1 | ✅ 7/7 |
 | Restore set staged on the Mac (where the phone is attached) | ✅ Tiers 1–3 available locally |
 | Tier 1 images verified byte-identical across both machines | ✅ 7/7 |
-| Battery ≥50% | ❌ **27% at last check — charge before flashing** |
+| Battery | ✅ was 90% at flash time; keep ≥50% for any future session |
 
-**Recovery capability is now in place.** The only outstanding item is battery.
+**Recovery capability is in place and was never needed** — the custom kernel booted on the first attempt, so no tier has been exercised on this device.
 
-Nothing gets flashed to the phone until the battery row is green and you give an explicit go-ahead.
+### 8.1 What the device now differs from stock in
+
+Anything restoring it to stock must account for all of these:
+
+| Partition / location | Current state | Restored by |
+|---|---|---|
+| `boot` | custom kernel `6.1.124-android14-11` | Tier 1+ |
+| `dtbo`, `vendor_kernel_boot` | our build | Tier 1+ |
+| `vendor_dlkm`, `system_dlkm` | our modules | Tier 1+ (fastbootd) |
+| `init_boot` | **Magisk 30.7 patched** | Tier 1+ |
+| `vbmeta` | **verity + verification disabled** (`flags=3`) | Tier 1+ — must use the *stock* image |
+| `/data/adb/modules/dockerhost` | Magisk module (Docker + SSH autostart) | **Tier 3 only** (or delete by hand) |
+| `/data/docker`, `/data/ssh` | ~5 GB binaries, images, keys | **Tier 3 only** (or delete by hand) |
+| SELinux | permissive at runtime | any reboot to stock |
+| `ota_disable_automatic_update` | `1` | survives Tier 1/2; reset by hand |
+
+Tiers 1 and 2 return the *system* to stock but leave userdata untouched. Only Tier 3 (`flash-all.sh` with `-w`) removes the on-device Docker and SSH installations.
