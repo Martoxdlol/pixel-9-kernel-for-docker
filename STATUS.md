@@ -1,58 +1,56 @@
 # Current status
 
-**Last updated:** 2026-08-11, after the custom kernel booted and was verified on the device.
+**Last updated:** 2026-08-11, after Docker was verified running natively and surviving reboots.
+
+**Project goal achieved.** Docker 29.7.2 runs natively on the Pixel 8 with real containers on the phone's own kernel.
 
 ---
 
-## Done ✅
+## Verified end to end ✅
 
 | Milestone | Evidence |
 |---|---|
-| Proved stock kernel cannot run Docker | `# CONFIG_PID_NS is not set`; `/proc/self/ns/` had no `pid`/`ipc`/`user` |
+| Stock kernel proven incapable | `# CONFIG_PID_NS is not set`; `/proc/self/ns/` had no `pid`/`ipc`/`user` |
 | Bootloader unlocked | `fastboot getvar unlocked` → `yes` |
-| Recovery staged + verified | factory + OTA `SHA256 OK`; 7/7 Tier 1 images byte-identical across machines |
-| Kernel source synced | `android-gs-shusky-6.1-android16`, 82/82 projects |
-| Configs applied | 21 flags; canonical defconfig in `reference/gki_defconfig.docker.canonical` |
-| Kernel built | `6.1.124-android14-11`, compile time ~5 min |
-| Built artifact verified pre-flash | `extract-ikconfig(Image)` → 11/11 flags; `boot.img[4096:]` byte-identical to `Image.lz4` |
-| Flashed | slot `b`: `vbmeta` (verity off), `boot`, `dtbo`, `vendor_kernel_boot`, `vendor_dlkm`, `system_dlkm` |
-| **Device boots on the custom kernel** | first attempt, no rollback needed |
-| **Docker prerequisites verified on the live device** | see below |
-| Automatic OTA disabled | `settings get global ota_disable_automatic_update` → `1` |
+| Recovery staged + verified | factory + OTA `SHA256 OK`; 7/7 Tier 1 images byte-identical |
+| Kernel built | `6.1.124-android14-11`, compile ~5 min |
+| Built artifact verified **before** flashing | `extract-ikconfig(Image)` 11/11 flags; `boot.img[4096:]` ≡ `Image.lz4` |
+| Flashed and booted | slot `b`, first attempt, no rollback needed |
+| Vendor modules intact | **0** ABI failures in `dmesg`, **319** modules loaded, Wi-Fi + cellular confirmed |
+| Root | Magisk 30.7, `init_boot` patched headlessly, `uid=0(root) … context=u:r:magisk:s0` |
+| **Docker daemon** | 29.7.2, `cgroupfs` driver, cgroup **v2**, 9 CPUs, 7.395 GiB |
+| **Real containers** | container `PID1=sh` in `pid:[4026536998]` vs host `init` in `pid:[4026531836]` |
+| Images pull over the network | `hello-world`, `alpine:3.24.1` |
+| Survives reboot unattended | verified twice — DNS, autostart, SELinux, images all persist |
+| `docker` as plain shell user | `server=29.7.2 client=29.7.2` with no `su` typed |
+| Auto-OTA disabled | `ota_disable_automatic_update` → `1` |
 
 ### The decisive before/after
 
 ```
-stock 6.1.145   /proc/self/ns/ = cgroup mnt net time time_for_children uts
-custom 6.1.124  /proc/self/ns/ = cgroup ipc mnt net pid pid_for_children
-                                 time time_for_children user uts
+stock  6.1.145   /proc/self/ns/ = cgroup mnt net time time_for_children uts
+custom 6.1.124   /proc/self/ns/ = cgroup ipc mnt net pid pid_for_children
+                                  time time_for_children user uts
 ```
 
-All 11 Docker-required flags `=y` in the running kernel. **0** vendor-module ABI failures in `dmesg`. **319** modules loaded. `sys.boot_completed = 1`.
-
 ---
 
-## Remaining ⏳
+## Known limitations (by design or accepted)
 
-1. **Root** — Magisk v30.7 staged in `restore/`; patch `init_boot`. [docs/05-docker-userland.md](docs/05-docker-userland.md) §1
-2. **SELinux permissive** + a **separate cgroup v2 hierarchy** (Android's v2 root exposes no controllers). §2–3
-3. **`dockerd`** static aarch64 binaries, `--data-root /data/docker`, `--iptables=false`, `--net=host`. §4–5
-4. **Prove it** — `docker run hello-world` + Docker's `check-config.sh`. §6
-
----
-
-## Worth confirming by hand
-
-**Wi-Fi, Bluetooth, camera, cellular.** These are what a vendor-module mismatch would break. `dmesg` shows zero ABI errors and 319 modules loaded, so they are expected to work — but the kernel patchlevel did move 6.1.145 → 6.1.124, so it deserves a real check rather than an inference.
+1. **No resource limits.** Android keeps `cpu`/`cpuset`/`blkio` in cgroup v1, so the v2 root exposes only `pids`. `--memory`/`--cpus` do nothing. Fixing it means fighting `system_server` — not worth it.
+2. **`vfs` storage driver.** overlayfs refuses FBE-encrypted `/data`. Space-hungry, slow pulls.
+3. **`--net=host` only.** Bridge networking needs manual iptables rules; the kernel bits (`BRIDGE_NETFILTER`, `VXLAN`, `MACVLAN`, `IPVLAN`) are compiled in, so it is achievable.
+4. **Bind-mounted volumes** will likely show garbled filenames under FBE. Not yet tested.
+5. **Patched Docker binaries** must be re-patched on upgrade (`scripts/patch-run-paths.py`).
 
 ---
 
 ## Standing hazards
 
 1. **Never `fastboot flashing lock`** with custom images installed — permanent brick.
-2. **Never take the Android 17 OTA.** No `shusky` kernel source exists for it (Android 17 GKI is 6.18). Auto-update is disabled; do not override manually.
+2. **Never take the Android 17 OTA.** No `shusky` kernel source exists for it (Android 17 GKI is 6.18). Auto-update is off; do not override.
 3. **No A/B rollback.** `slot-unbootable:a = yes`, no `_a` logical partitions. The staged factory image is the only recovery. Never `--set-active=a`.
-4. **SELinux + cgroups reset on every boot** once Docker is set up — needs a boot hook.
+4. **Magisk default response is Grant** — any root request is auto-approved. Consider reverting to *Ask* in Magisk → Settings → Respuesta predeterminada.
 
 ---
 
@@ -65,5 +63,16 @@ All 11 Docker-required flags `=y` in the running kernel. **0** vendor-module ABI
 | Kernel tree | `~/shusky-kernel` on the build host |
 | Restore images | `~/pixel8-restore/` on the build host; `restore/` locally (gitignored) |
 | Built images | `built/` locally (gitignored) |
+| On-device Docker | binaries `/data/docker/bin`, data `/data/docker/data`, socket `/data/docker/docker.sock` |
+| On-device persistence | Magisk module `/data/adb/modules/dockerhost` |
+| Daemon log | `/data/docker/dockerd.log` |
 
-**Delete the plaintext SSH password file** at the repo root if it still exists — key auth replaced it and `.gitignore` excludes it, but it should not persist on disk.
+### Quick health check
+
+```bash
+adb shell docker version --format '{{.Server.Version}}'
+adb shell docker run --rm --net=host alpine uname -rm
+adb shell /debug_ramdisk/su -c 'getenforce; pgrep -x dockerd >/dev/null && echo dockerd running'
+```
+
+**Housekeeping:** delete the plaintext SSH password file at the repo root if it still exists — key auth replaced it and `.gitignore` excludes it, but it should not persist on disk.

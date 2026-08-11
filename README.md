@@ -6,19 +6,28 @@ This required compiling a custom GKI kernel, because Google's stock Pixel kernel
 
 ---
 
-## Status
+## Status: working ✅
+
+```
+$ adb shell docker run --rm --net=host alpine sh -c 'echo PID1=$(cat /proc/1/comm) kernel=$(uname -r)'
+PID1=sh kernel=6.1.124-android14-11
+```
 
 | Milestone | State |
 |---|---|
-| Prove stock kernel cannot run Docker | ✅ evidence in [docs/01-kernel-analysis.md](docs/01-kernel-analysis.md) |
-| Bootloader unlocked | ✅ |
-| Recovery images staged + checksum-verified | ✅ [docs/04-restore.md](docs/04-restore.md) |
-| Custom kernel built with all Docker prerequisites | ✅ `6.1.124-android14-11`, all 21 flags verified in the built binary |
-| Flashed to device | ✅ slot `b` |
-| **Device boots on the custom kernel** | ✅ |
-| Verify `/proc/self/ns/pid` on the running device | ⏳ blocked on re-enabling USB debugging (unlock wiped `/data`) |
-| Root (Magisk) | ⏳ |
-| Docker daemon running | ⏳ [docs/05-docker-userland.md](docs/05-docker-userland.md) |
+| Prove stock kernel cannot run Docker | ✅ [docs/01-kernel-analysis.md](docs/01-kernel-analysis.md) |
+| Bootloader unlocked, recovery staged + checksum-verified | ✅ [docs/04-restore.md](docs/04-restore.md) |
+| Custom kernel built, all 21 flags verified **in the built binary** | ✅ `6.1.124-android14-11` |
+| Flashed, boots, 0 vendor-module ABI failures, 319 modules | ✅ slot `b` |
+| `/proc/self/ns/pid` exists on the running device | ✅ |
+| Root (Magisk 30.7, `init_boot` patched headlessly) | ✅ |
+| **Docker 29.7.2 daemon running, real containers** | ✅ [docs/05-docker-userland.md](docs/05-docker-userland.md) |
+| Survives reboot unattended | ✅ verified twice |
+| `docker` usable as plain shell user | ✅ |
+
+Real containerization, proven: container `PID 1 = sh` in `pid:[4026536998]` vs host `init` in `pid:[4026531836]`, both on the phone's own kernel.
+
+Not working: resource limits (`--memory`/`--cpus`) and bridge networking — see [docs/05-docker-userland.md](docs/05-docker-userland.md) §8.
 
 Live detail: [STATUS.md](STATUS.md)
 
@@ -55,14 +64,19 @@ docs/
   02-kernel-build.md       how to build a Docker-capable kernel, and the 6 traps
   03-flashing.md           the exact flash sequence performed, incl. dm-verity
   04-restore.md            restore-to-stock plan, 5 tiers
-  05-docker-userland.md    remaining work: cgroups, SELinux, dockerd
+  05-docker-userland.md    root, dockerd, and the 6 Android-specific fixes
 scripts/
   apply-docker-configs.sh  patch the GKI defconfig (idempotent, self-checking)
   build-pipeline.sh        gated build: config → verify → compile
   verify-build.sh          prove the BUILT kernel contains the flags
   flash-custom-kernel.sh   the flash sequence, in the safe order
   patch-vbmeta-noverity.sh disable dm-verity by patching one AVB byte
+  patch-run-paths.py       redirect hardcoded /run/* in Docker binaries to /tmp/*
   diskguard.sh             abort a runaway sync before it fills the disk
+  device/
+    service.sh             Magisk late_start: SELinux, tmpfs dirs, start dockerd
+    docker                 /system/bin/docker wrapper (escalates, quotes args)
+    dockerenv              env shim: socket + CA bundle
 reference/
   device-stock-6.1.145.config      config pulled from the device, pre-change
   built-kernel-6.1.124.config      config extracted from our built kernel
@@ -102,6 +116,27 @@ Three of those details are load-bearing and none are in AOSP's documentation. Se
 scripts/flash-custom-kernel.sh /path/to/out/shusky/dist
 ```
 
+### Install Docker (after the kernel boots)
+
+Full detail in [docs/05-docker-userland.md](docs/05-docker-userland.md). In outline:
+
+```bash
+# 1. root: patch init_boot (NOT boot) with Magisk, headlessly
+#    then grant ADB root in the Magisk app (GUI, unavoidable) - §2.1
+
+# 2. static aarch64 binaries, patched for Android's read-only /
+curl -O https://download.docker.com/linux/static/stable/aarch64/docker-29.7.2.tgz
+tar xzf docker-29.7.2.tgz
+scripts/patch-run-paths.py docker/          # /run/* -> /tmp/*, same byte length
+adb push docker/. /data/local/tmp/dockerbin/
+
+# 3. install + persist via a Magisk module (DNS, CA bundle, autostart, wrapper)
+#    see scripts/device/ and docs/05-docker-userland.md §7
+
+# 4. prove it
+adb shell docker run --rm --net=host hello-world
+```
+
 ### Restore to stock
 
 ```bash
@@ -133,11 +168,16 @@ fastboot reboot
 
 ## Accepted trade-offs
 
-- **Kernel patchlevel downgrade**, 6.1.145 → 6.1.124. Google builds shipping GKI separately and injects it as a prebuilt; the in-manifest source lags ~21 stable releases. Same `android14` KMI, all vendor modules rebuilt against it, so it is internally consistent. No newer shiba GKI source exists.
+- **Kernel patchlevel downgrade**, 6.1.145 → 6.1.124. Google builds shipping GKI separately and injects it as a prebuilt; the in-manifest source lags ~21 stable releases. Same `android14` KMI, all vendor modules rebuilt against it, so it is internally consistent (0 ABI failures measured). No newer shiba GKI source exists.
 - **dm-verity and AVB verification disabled**, required because our `vendor_dlkm`/`system_dlkm` hashes cannot match the stock `vbmeta` descriptors.
-- **SELinux must be permissive** for Docker, re-applied every boot.
+- **SELinux permissive**, re-applied every boot by the Magisk module.
+- **`vfs` storage driver, not `overlay2`** — overlayfs refuses FBE-encrypted `/data`. Every image layer is a full copy.
+- **No container resource limits.** Android keeps `cpu`/`cpuset`/`blkio` in cgroup v1, so the v2 root exposes only `pids`. `--memory`/`--cpus` silently do nothing.
+- **`--net=host` only.** Bridge networking needs hand-written iptables rules.
+- **Docker binaries are byte-patched** (`/run/*` → `/tmp/*`) and must be re-patched on upgrade. Stock copies kept as `/data/docker/bin/*.stock`.
+- **Magisk default response set to Grant**, which auto-approves any root request. Consider reverting to *Ask* now that setup is done.
 - **Play Integrity fails permanently** — banking apps, Wallet.
-- **Every OTA breaks this** and requires a rebuild + reflash.
+- **Every OTA breaks this** and requires a rebuild + reflash. Auto-update is disabled.
 
 ---
 

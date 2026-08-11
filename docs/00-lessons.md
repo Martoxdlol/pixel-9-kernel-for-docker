@@ -310,7 +310,71 @@ Use `-sS` or `--no-progress-meter` in any command whose output you'll read. One 
 
 ---
 
-## F. What was cheap and what was expensive
+## F. Docker userland on Android
+
+The kernel was the hard *prerequisite*, but not the hard *work*. Six separate problems stood between a booted custom kernel and `docker run`.
+
+### F1. Android has no `/run`, and Docker hardcodes it
+
+```
+failed to mkdir /run/docker/plugins: mkdir /run: read-only file system
+```
+
+`/` is `/dev/block/dm-0 ext4 ro`; `remount,rw` fails at the device-mapper level, so `/run` can never exist. There is **no flag** for the plugin dir, and `--exec-root` does not cover it.
+
+**`/tmp` *is* a writable tmpfs on Android** — and the replacements are byte-identical in length, so the strings can be patched in place:
+
+| Literal | Replacement | Bytes |
+|---|---|---|
+| `/run/docker` | `/tmp/docker` | 11 |
+| `/run/containerd` | `/tmp/containerd` | 15 |
+| `/run/runc` | `/tmp/runc` | 9 |
+
+Patch `containerd-shim-runc-v2` too — it fails *later*, at container creation, not at daemon start. Always assert the file size is unchanged before writing ([`scripts/patch-run-paths.py`](../scripts/patch-run-paths.py)).
+
+### F2. overlayfs cannot use FBE-encrypted `/data`
+
+`CONFIG_OVERLAY_FS=y` and `overlay` is in `/proc/filesystems`, yet: `failed to mount overlay: invalid argument`. The device uses file-based encryption, and overlayfs rejects an encrypted `upperdir`. Use `--storage-driver vfs` — correct, but every layer is a full copy.
+
+**Kernel support present ≠ mount will succeed.** The filesystem underneath matters.
+
+### F3. Go binaries need `/etc/resolv.conf`, which Android lacks
+
+`lookup … on [::1]:53: connection refused` — Go's resolver falls back to localhost. `--dns` configures *containers*, not the daemon's own image pulls. Fix with a **Magisk module** (`system/etc/resolv.conf`): magic mount is the correct way to add files to read-only `/system`, and it persists.
+
+### F4. Go does not read Android's CA store
+
+Android keeps 143 hash-named certs in `/system/etc/security/cacerts/`; Go's TLS stack ignores that layout, giving `x509: certificate signed by unknown authority`. Concatenate them into one PEM bundle — Android's files are PEM plus trailing human-readable text, which Go's PEM scanner skips — and export `SSL_CERT_FILE`.
+
+### F5. MagiskSU parses leading options, breaking argument passthrough
+
+`su 0 docker ps --format '{{.Names}}'` → `su: unrecognized option '--format'`. MagiskSU only accepts a command via `-c`, so a wrapper must shell-quote every argument into a single string. Prefer this over relaxing the API socket to 0666.
+
+### F6. Magisk denies root and records the denial
+
+Default response is *Preguntar* with a **10-second** timeout. Unanswered prompts deny — and the denial is written as a **persistent per-uid policy** that overrides the default you set afterwards. So fixing *Respuesta predeterminada → Conceder* is not enough; the stale `[SharedUID] Shell` entry in the **Superusuario** tab must also be re-enabled or deleted. `su` also lives at `/debug_ramdisk/su` and is not on `PATH`.
+
+### F7. Resource limits are unavailable, and that is not worth fixing
+
+Android keeps `cpu`, `cpuset` and `blkio` in cgroup **v1**, so the v2 root exposes only `pids` and Docker warns about every limit. Containers run; `--memory`/`--cpus` do nothing. Moving Android's controllers to v2 would fight `system_server` — crashing the phone to gain `--memory` is a bad trade.
+
+`CONFIG_CGROUP_PIDS=y` from our kernel is why `pids` appears at all; on stock, `cgroup.controllers` was **empty**.
+
+### F8. `pkill -f <name>` kills your own shell
+
+`pkill -f dockerd` matched the `su -c` command line that *contained* the word and killed the session — output was a bare `Terminated`. Use `pkill -x` (exact process name) inside scripts that mention the process they are killing.
+
+### F9. Do not nest heredocs inside `su -c`
+
+An early boot script came out as `[ \"$(getprop sys.boot_completed)\" = 1 ]` with literal backslash-quotes. It is *syntactically valid*, so `sh -n` reported OK, but it compares `"1"` to `1` and loops forever. Write the script locally, `adb push` it, then `cp` it into place.
+
+### F10. Verify GUI taps against a fresh screenshot of the current screen
+
+Reusing coordinates from an earlier screen turned on Magisk's "Restrict root capabilities" — the Magisk settings screen has no bottom navigation bar, so a tap aimed at a tab landed on a toggle. Screenshot, locate, tap, then screenshot again to confirm. Better still, hand GUI steps to the human.
+
+---
+
+## G. What was cheap and what was expensive
 
 | Phase | Wall time | Note |
 |---|---|---|
@@ -319,6 +383,12 @@ Use `-sS` or `--no-progress-meter` in any command whose output you'll read. One 
 | `repo sync` | **~1 h 50 m** | ~50 min wasted on the 64 GB clone bundle (§A3) |
 | Config canonicalization fight | ~10 min | 2 failed attempts |
 | **Kernel compile** | **~5 min** | Ryzen 7 7700X, 16 threads — far cheaper than expected |
-| Flash + boot | ~5 min | |
+| Flash + boot | ~5 min | booted first try |
+| Root (Magisk) | ~25 min | headless patch was quick; the su-policy fight was not (§F6) |
+| Docker userland | ~35 min | six distinct problems (§F1–F7) |
 
-The build everyone fears was the cheapest step. **Time went to the source sync and to build-system traps, not compilation.** Optimize for that: use `--no-clone-bundle`, and verify the built artifact early so a wasted cycle costs 5 minutes instead of an hour.
+Two things are worth internalizing:
+
+**The kernel compile was the cheapest step of the whole project.** Time went to the source sync and to build-system traps, not compilation. Optimize for that: use `--no-clone-bundle`, and verify the built artifact early so a wasted cycle costs 5 minutes instead of an hour.
+
+**The kernel was the hard prerequisite, not the hard work.** Getting `PID_NS` compiled in was one config line once the build system was understood. Making Docker actually *run* took six independent fixes — read-only `/`, FBE vs overlayfs, missing `resolv.conf`, an unreadable CA store, argument-mangling `su`, and cgroup v1/v2 split. None are documented anywhere as an Android/Docker issue; all are consequences of Android not being a normal Linux distribution.

@@ -1,0 +1,15 @@
+#!/system/bin/sh
+# `docker` for any user on the phone.
+# The Docker API socket is root-only by design, so non-root callers are
+# escalated through Magisk su. MagiskSU only takes a command via -c, and it
+# parses leading options itself, so every argument is shell-quoted here to
+# survive the round trip (e.g. `docker ps --format '{{.Names}}'`).
+if [ "$(id -u)" = "0" ]; then
+  exec /data/docker/bin/dockerenv "$@"
+fi
+cmd=/data/docker/bin/dockerenv
+for a in "$@"; do
+  esc=$(printf '%s' "$a" | sed "s/'/'\\\\''/g")
+  cmd="$cmd '$esc'"
+done
+exec /debug_ramdisk/su -c "$cmd"
