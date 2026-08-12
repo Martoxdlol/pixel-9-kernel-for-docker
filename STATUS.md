@@ -28,7 +28,8 @@
 | **Docker driven remotely over SSH** | verified after reboot, no adb/cable |
 | **Container bridge networking** | full internet from containers (`apk add` works) |
 | **Docker Swarm** | manager active, overlay networks, services schedule |
-| **Dokploy** | `http://192.168.68.67:3000` → HTTP 200 `/register`, container healthy |
+| **Dokploy** | `http://192.168.68.67:3000` → HTTP 200, container healthy |
+| **Traefik** | `dokploy-traefik` on :80/:443, no errors (needed the socket-path fix) |
 
 ### The decisive before/after
 

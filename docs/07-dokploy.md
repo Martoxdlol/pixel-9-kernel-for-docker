@@ -129,6 +129,37 @@ docker service update --detach \
 
 **Gotcha:** do *not* combine `--mount-rm` and `--mount-add` for the same target in one command. Docker applies `--mount-add` first and `--mount-rm` second, so the removal cancels the addition and you silently end up with no mount at all.
 
+### 6.1 Traefik hits the same socket problem — and the installer hides it
+
+Traefik is started with `docker run` (not as a Swarm service) and binds the same
+socket. It failed, yet **the installer printed "Congratulations, Dokploy is
+installed!" anyway**. The only clue is a stray `Run 'docker run --help'` line
+just above it. The real error is buried ~15,000 lines into the install log:
+
+```
+docker: Error response from daemon: error while creating mount source path
+        '/var/run/docker.sock': mkdir /var: read-only file system
+```
+
+Result: no reverse proxy, nothing listening on 80/443, and deployed apps
+unreachable by domain — while the UI on :3000 looks perfectly healthy.
+
+Fix — start it by hand with the source repointed:
+
+```bash
+docker rm -f dokploy-traefik 2>/dev/null
+docker run -d   --name dokploy-traefik --restart always   -v /etc/dokploy/traefik/traefik.yml:/etc/traefik/traefik.yml   -v /etc/dokploy/traefik/dynamic:/etc/dokploy/traefik/dynamic   -v /data/docker/docker.sock:/var/run/docker.sock:ro   -p 80:80/tcp -p 443:443/tcp -p 443:443/udp   traefik:v3.6.7
+docker network connect dokploy-network dokploy-traefik
+```
+
+Verify: `curl http://<phone>:80/` should return **404** — that is Traefik
+running with no route configured yet, which is correct at this stage.
+
+**Any future container Dokploy creates that binds `/var/run/docker.sock` will
+fail the same way.** There is no host-side workaround: `/var` cannot be created
+on Android, so each such spec must have its bind source repointed at
+`/data/docker/docker.sock`.
+
 ---
 
 ## 7. ⚠️ IPVS: Swarm VIPs do not work (known limitation)
@@ -215,8 +246,9 @@ sh /data/dokploy-install.sh
 
 | | |
 |---|---|
-| UI | `http://192.168.68.67:3000` → `/register` |
-| Services | `dokploy 1/1`, `dokploy-postgres 1/1` |
+| UI | `http://192.168.68.67:3000` → HTTP 200 |
+| Reverse proxy | `dokploy-traefik` on :80, :443 (tcp+udp) — 404 with no route, as expected |
+| Services | `dokploy 1/1` (healthy), `dokploy-postgres 1/1` |
 | Secrets | `dokploy_auth_secret`, `dokploy_postgres_password` |
 | Networks | `dokploy-network` (overlay), `ingress`, `docker_gwbridge` |
 | Config | `/data/dokploy` (bind-mounted at `/etc/dokploy`) |
