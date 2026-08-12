@@ -26,12 +26,12 @@ PID1=sh kernel=6.1.124-android14-11
 | `docker` usable as plain shell user | ✅ |
 | **Remote access over SSH** (Dropbear, key-only, port 8022) | ✅ [docs/06-remote-ssh.md](docs/06-remote-ssh.md) |
 | **Container bridge networking + internet** | ✅ needed Android policy-routing rules |
-| **Docker Swarm** (overlay networks, services) | ✅ VIPs limited — see [docs/07-dokploy.md](docs/07-dokploy.md) §7 |
+| **Docker Swarm** (overlay networks, services, **working VIPs**) | ✅ [docs/07-dokploy.md](docs/07-dokploy.md) §7 |
 | **Dokploy PaaS** at `:3000` | ✅ [docs/07-dokploy.md](docs/07-dokploy.md) |
 
 Real containerization, proven: container `PID 1 = sh` in `pid:[4026536998]` vs host `init` in `pid:[4026531836]`, both on the phone's own kernel.
 
-Not working: resource limits (`--memory`/`--cpus`), and Swarm **virtual IPs** (IPVS sub-options missing from the kernel — use `--endpoint-mode dnsrr`). Bridge networking now works.
+Not working: container resource limits (`--memory`/`--cpus`) — Android keeps `cpu`/`cpuset`/`blkio` in cgroup v1, so the v2 root exposes only `pids`. Everything else, including bridge networking and Swarm VIPs, works.
 
 Live detail: [STATUS.md](STATUS.md)
 
@@ -78,7 +78,8 @@ scripts/
   flash-custom-kernel.sh   the flash sequence, in the safe order
   restore-tier1.sh         back to stock system partitions, keeps userdata
   patch-vbmeta-noverity.sh disable dm-verity by patching one AVB byte
-  patch-run-paths.py       redirect hardcoded /run/* in Docker binaries to /tmp/*
+  patch-run-paths.py       redirect hardcoded /run/* and /var/* in Docker binaries
+  build-iptables-android.sh iptables with the ipvs match (Android's lacks it)
   diskguard.sh             abort a runaway sync before it fills the disk
   device/
     service.sh             Magisk late_start: SELinux, tmpfs dirs, dockerd + sshd
@@ -190,6 +191,7 @@ Tier 1 must reflash the **stock `vbmeta`** (the device runs one with verity disa
 - **SELinux permissive**, re-applied every boot by the Magisk module.
 - **`vfs` storage driver, not `overlay2`** — overlayfs refuses FBE-encrypted `/data`. Every image layer is a full copy.
 - **No container resource limits.** Android keeps `cpu`/`cpuset`/`blkio` in cgroup v1, so the v2 root exposes only `pids`. `--memory`/`--cpus` silently do nothing.
+- **A custom `iptables` is required** for Swarm: Android's has no `libxt_ipvs`, without which the Swarm load balancer cannot be programmed.
 - **`--net=host` only.** Bridge networking needs hand-written iptables rules.
 - **Docker binaries are byte-patched** (`/run/*` → `/tmp/*`) and must be re-patched on upgrade. Stock copies kept as `/data/docker/bin/*.stock`.
 - **Magisk default response set to Grant**, which auto-approves any root request. Consider reverting to *Ask* now that setup is done.

@@ -1,6 +1,6 @@
 # Dokploy on the Pixel 8
 
-**Status: installed and running.** `http://192.168.68.67:3000` serves the Dokploy UI (HTTP 200 at `/register`), with `dokploy 1/1` and `dokploy-postgres 1/1` as Docker Swarm services on the phone.
+**Status: installed, running, and surviving reboots unattended.** `http://192.168.68.67:3000` serves the Dokploy UI (HTTP 200 at `/register`), with `dokploy 1/1` and `dokploy-postgres 1/1` as Docker Swarm services on the phone.
 
 ```
 $ curl -sSL -o /dev/null -w '%{http_code} %{url_effective}\n' http://192.168.68.67:3000/
@@ -162,7 +162,7 @@ on Android, so each such spec must have its bind source repointed at
 
 ---
 
-## 7. ⚠️ IPVS: Swarm VIPs do not work (known limitation)
+## 7. IPVS: Swarm VIPs — broken, then fixed
 
 The most subtle failure. Dokploy hung on:
 
@@ -190,30 +190,108 @@ CONFIG_IP_VS=y                          <- core enabled
 
 `CONFIG_IP_VS=y` was enabled because Docker's `check-config.sh` asks for `NETFILTER_XT_MATCH_IPVS`. **The sub-options are separate and default to off**, so IPVS is present (`/proc/net/ip_vs` exists) but inert.
 
-### Workaround in place
+### The fix: two halves, kernel *and* userspace
 
-Switch affected services to DNS round-robin, which bypasses IPVS — DNS then returns the container IP directly:
+The kernel rebuild was necessary but **not sufficient** — fixing it moved the
+error rather than removing it.
 
-```bash
-docker service update --detach --endpoint-mode dnsrr dokploy-postgres
-# dokploy-postgres now resolves to 10.0.1.253, TCP 5432 OPEN
-```
-
-Constraint: `dnsrr` cannot be combined with ingress-mode published ports. Services that publish ports need `--publish mode=host` instead.
-
-### Proper fix (not yet applied)
-
-Rebuild the kernel adding:
+**Half 1 — kernel.** Added to the GKI defconfig and rebuilt (~5 min compile,
+flashed, booted first try, 0 vendor-module ABI failures, 319 modules):
 
 ```
 CONFIG_IP_VS_PROTO_TCP=y
 CONFIG_IP_VS_PROTO_UDP=y
 CONFIG_IP_VS_RR=y
 CONFIG_IP_VS_WRR=y
+CONFIG_IP_VS_SH=y
+CONFIG_IP_VS_LC=y
 CONFIG_IP_VS_NFCT=y
 ```
 
-The compile is ~5 minutes ([02-kernel-build.md](02-kernel-build.md)); it needs a flash and reboot. Until then, **assume Swarm VIPs are non-functional** and use `dnsrr` for any service that other services must reach by name.
+`/proc/sys/net/ipv4/vs/` now exists, so the old error disappeared:
+
+```
+before: Failed to add firewall mark rule: open /proc/sys/net/ipv4/vs/conntrack: no such file or directory
+after:  Failed to add firewall mark rule: [-t nat -A POSTROUTING -m ipvs --ipvs ...]
+```
+
+**Half 2 — userspace iptables.** The new error is the real one:
+
+```
+$ iptables -m ipvs --help
+iptables v1.8.11 (legacy): Couldn't find match `ipvs'
+```
+
+**Android's `iptables` is built with a reduced extension set and has no
+`libxt_ipvs`**, so Docker cannot install the SNAT rule its load balancer needs —
+regardless of kernel support. Cross-compiled iptables 1.8.11 with the NDK
+([`scripts/build-iptables-android.sh`](../scripts/build-iptables-android.sh)),
+installed to `/data/docker/bin/`, and put that directory first in dockerd's
+`PATH`. Android's own `/system/bin/iptables` is untouched — `netd` calls it by
+absolute path, so only Docker sees ours.
+
+Three Android porting fixes were required, all in the script:
+
+| Problem | Fix |
+|---|---|
+| bionic has no `prioritynames`/`facilitynames` (glibc `SYSLOG_NAMES`), used by `libxt_LOG.c` | compat header supplying both tables |
+| `O_PATH` is a bionic macro in `<fcntl.h>`; `libxt_cgroup.c` uses it as an enum identifier → `error: expected identifier` | `#undef O_PATH` before the enum |
+| upstream hardcodes `/run/xtables.lock`; no `/run` on Android → iptables exits **status 4**, dockerd fails with `failed to create NAT chain DOCKER` | `--with-xt-lock-name=/tmp/xtables.lock` |
+
+`--disable-nftables` avoids libmnl/libnftnl entirely; we only need legacy, which
+matches both Android and our `NF_TABLES=off` kernel.
+
+### Result — verified
+
+```
+$ nsenter --net=/data/docker/run/netns/lb_ds9w3tsvw cat /proc/net/ip_vs
+FWM  00000100 rr
+  -> 0A000102:0000      Masq    1      0          0
+```
+
+`rr` is the round-robin scheduler compiled in above. Swarm now programs IPVS,
+and the VIP that was closed is open:
+
+| | Before | After |
+|---|---|---|
+| `/proc/sys/net/ipv4/vs/conntrack` | missing | present |
+| Swarm IPVS rules | none | `FWM … rr → Masq` |
+| TCP to service VIP | **CLOSED** | **OPEN** |
+| `dokploy-postgres` | `dnsrr` workaround | **`vip`**, as designed |
+| firewall-mark errors in the log | every retry | **0** |
+
+`--endpoint-mode dnsrr` is no longer needed.
+
+---
+
+## 7a. Three boot-persistence bugs found while validating
+
+Rebooting repeatedly to verify the fix exposed three latent bugs, all now fixed
+in [`scripts/device/service.sh`](../scripts/device/service.sh):
+
+1. **Stale pidfiles.** `--exec-root` points at persistent `/data`, but on a
+   normal Linux it lives in `/var/run` — a tmpfs cleared at boot. So
+   `docker.pid` and containerd's state survived reboots. dockerd then refused to
+   start with `process with PID 4519 is still running` (that PID had been reused
+   by an unrelated process), and after that with
+   `timeout waiting for containerd to start`. The boot script now deletes
+   `docker.pid`, any `*.pid` under the exec-root, and `run/containerd` before
+   starting. **This bug is intermittent** — it only bites when the recorded PID
+   happens to be reused, which is why earlier reboots looked fine.
+
+2. **`nohup` is not enough.** dockerd started with `nohup … &` from an
+   `su -c` session was terminated when that session ended. It needs `setsid`.
+
+3. **Magisk kills backgrounded subshells.** The routing rules were added by a
+   `( … ) &` subshell inside `service.sh` that waits for `table wlan0`. When
+   Magisk's service returns, that subshell dies — silently leaving containers
+   with no network. It is now a separate script launched with `setsid`.
+
+Validated by a clean reboot with nothing run by hand:
+
+```
+rules=6   dokploy:1/1  dokploy-postgres:1/1   ui=200      (~4 min after boot)
+```
 
 ---
 
@@ -264,7 +342,7 @@ Dokploy **works**, but it is a poor fit for this device:
 
 - **`vfs` makes everything expensive.** ~60 GB for two services, and slow pulls. overlayfs is unavailable because `/data` is FBE-encrypted.
 - **No resource limits** — Android keeps `cpu`/`cpuset`/`blkio` in cgroup v1, so `--memory`/`--cpus` are silently ignored. A runaway container cannot be capped.
-- **Swarm VIPs are broken** until the kernel is rebuilt (§7).
+- **Swarm VIPs required both a kernel rebuild and a custom iptables** (§7) — solved, but it is two more things to redo on any upgrade.
 - **Every Docker upgrade needs re-patching** (`/run/*` and `/var/*`).
 - Dokploy expects a long-lived server; a phone sleeps, drops Wi-Fi, and thermally throttles.
 

@@ -20,6 +20,17 @@ mkdir -p /data/dokploy
 [ -s /data/docker/ca-certificates.crt ] || \
   cat /system/etc/security/cacerts/* > /data/docker/ca-certificates.crt 2>/dev/null
 
+# --exec-root is on persistent /data, but on a normal Linux it lives in /var/run
+# (tmpfs, cleared at boot). So pidfiles and containerd state survive a reboot and
+# dockerd refuses to start: "process with PID N is still running" once that PID
+# is reused, or "timeout waiting for containerd to start". Clear them.
+rm -f /data/docker/docker.pid
+find /data/docker/run -name '*.pid' -delete 2>/dev/null
+rm -rf /data/docker/run/containerd 2>/dev/null
+rm -f /tmp/xtables.lock
+
+# /data/docker/bin first: dockerd must use OUR iptables (Android's lacks the
+# `ipvs` match, without which Swarm cannot program its load balancer).
 export PATH=/data/docker/bin:$PATH
 export SSL_CERT_FILE=/data/docker/ca-certificates.crt
 export SSL_CERT_DIR=/system/etc/security/cacerts
@@ -40,20 +51,25 @@ nohup /data/docker/bin/dockerd \
 # Container traffic therefore matches no rule in EITHER direction.
 #   from <subnet> lookup wlan0 -> egress finds the default route
 #   to   <subnet> lookup main  -> replies find their way back to the bridge
-( # `table wlan0` only exists once Wi-Fi associates; a fixed sleep loses the
-  # race and `ip rule add ... lookup wlan0` silently fails. Poll for it.
-  n=0
-  while [ $n -lt 90 ]; do
-    ip route show table wlan0 2>/dev/null | grep -q '^default' && break
-    sleep 2; n=$((n+1))
-  done
-  for net in 172.17.0.0/16 172.18.0.0/16 10.0.0.0/8; do
-    ip rule del from $net lookup wlan0 2>/dev/null
-    ip rule add from $net lookup wlan0 priority 15000
-    ip rule del to $net lookup main 2>/dev/null
-    ip rule add to $net lookup main priority 14999
-  done
-) &
+# Android's `table wlan0` only exists once Wi-Fi associates, so this has to
+# wait. It must run DETACHED: a plain `( ... ) &` subshell is killed when
+# Magisk's service.sh returns, which silently left the rules unapplied.
+cat > /data/docker/setup-routing.sh <<'ROUTE'
+#!/system/bin/sh
+n=0
+while [ $n -lt 150 ]; do
+  ip route show table wlan0 2>/dev/null | grep -q '^default' && break
+  sleep 2; n=$((n+1))
+done
+for net in 172.17.0.0/16 172.18.0.0/16 10.0.0.0/8; do
+  ip rule del from $net lookup wlan0 2>/dev/null
+  ip rule add from $net lookup wlan0 priority 15000 2>/dev/null
+  ip rule del to $net lookup main 2>/dev/null
+  ip rule add to $net lookup main priority 14999 2>/dev/null
+done
+ROUTE
+chmod 755 /data/docker/setup-routing.sh
+setsid /data/docker/setup-routing.sh < /dev/null > /dev/null 2>&1 &
 
 # ---- SSH (dropbear, key-only) -------------------------------------------
 # Dropbear rejects an authorized_keys path whose parents are not root-owned and

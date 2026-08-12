@@ -380,7 +380,40 @@ is refused.
 
 **When enabling a kernel subsystem, enable its protocol and algorithm
 sub-options too, then verify the feature end to end rather than grepping for the
-parent symbol.**
+parent symbol.** Fixed by adding `IP_VS_PROTO_TCP/UDP`, `IP_VS_RR`, `IP_VS_WRR`,
+`IP_VS_SH`, `IP_VS_LC`, `IP_VS_NFCT`.
+
+### F8a. Fixing the kernel only moved the error — check userspace too
+
+After the rebuild the failure changed rather than disappeared:
+
+```
+before: open /proc/sys/net/ipv4/vs/conntrack: no such file or directory   (kernel)
+after:  iptables: Couldn't find match `ipvs'                              (userspace)
+```
+
+**Android's `iptables` is built with a reduced extension set** and ships no
+`libxt_ipvs`, so Docker could not install the SNAT rule its load balancer needs
+no matter how capable the kernel was. A kernel feature is only usable if the
+userspace tool that programs it was built with the matching extension.
+
+Fixed by cross-compiling iptables 1.8.11 and putting it ahead of Android's in
+dockerd's `PATH` only — `netd` calls `/system/bin/iptables` by absolute path, so
+the system is unaffected. See `scripts/build-iptables-android.sh`.
+
+### F8b. Porting C to bionic: three recurring collisions
+
+From the iptables build, all likely to recur in any GNU-ish source:
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `use of undeclared identifier 'prioritynames'` | glibc's `SYSLOG_NAMES` tables; bionic has none | supply a compat header with `CODE prioritynames[]`/`facilitynames[]` |
+| `error: expected identifier` on an `enum` | bionic defines `O_PATH` as a macro in `<fcntl.h>`; the source uses it as an enum member | `#undef O_PATH` before the enum |
+| tool exits **status 4**, no useful message | upstream hardcodes `/run/xtables.lock`; Android has no `/run` | `--with-xt-lock-name=/tmp/xtables.lock` |
+
+The third is the `/run` theme again (§F1): **any Linux program with a hardcoded
+`/run` or `/var` path will fail on Android**, and the failure is usually an
+unhelpful exit code rather than a message naming the path.
 
 ### F9. Android policy routing silently drops container traffic
 
@@ -461,7 +494,56 @@ Dropbear compiled without syslog has **no `-E`**. Passing it makes Dropbear prin
 
 ---
 
-## H. What was cheap and what was expensive
+## H. Boot persistence on Android
+
+Found by rebooting repeatedly to validate a fix. Each was silent and
+intermittent — exactly the kind that looks fine until it doesn't.
+
+### H1. Runtime state on persistent storage breaks restarts
+
+Docker's `--exec-root` was pointed at `/data`, but on a normal Linux it lives in
+`/var/run` — **a tmpfs cleared at every boot**. So pidfiles and containerd state
+survived reboots and dockerd refused to start:
+
+```
+failed to start daemon: process with PID 4519 is still running
+failed to start containerd: timeout waiting for containerd to start
+```
+
+Nothing was actually running; the recorded PIDs had simply been **reused** by
+unrelated processes. This is intermittent by nature — several earlier reboots
+were fine purely because those PIDs happened not to be reused. Clear
+`docker.pid`, every `*.pid` under the exec-root, and `run/containerd` at boot.
+
+**Generalisation:** when a Linux daemon expects part of its state on tmpfs and
+you relocate it to persistent storage, you inherit a stale-state bug that only
+appears sometimes.
+
+### H2. `nohup` is not enough; use `setsid`
+
+A daemon started with `nohup … &` from an `adb shell su -c` session was
+terminated when the session ended. `setsid` detaches it properly.
+
+### H3. Magisk kills backgrounded subshells when `service.sh` returns
+
+The routing rules were applied by a `( … ) &` subshell inside the Magisk boot
+script that polls for `table wlan0`. When `service.sh` returns, that subshell is
+killed — so on a real boot the rules were **never applied** and containers had
+no network, while a manual test of the same code always worked.
+
+Anything in a Magisk boot script that must outlive the script needs its own
+`setsid`-launched helper.
+
+### H4. `pgrep -f <name>` matches far more than you think
+
+`pgrep -f service.sh` reported the boot script still running. It was matching
+`com.shannon.rcsservice` — an unrelated Android process whose command line
+contains that substring. It sent the diagnosis in the wrong direction for a
+while. Prefer `pgrep -x`, or match on something distinctive.
+
+---
+
+## I. What was cheap and what was expensive
 
 | Phase | Wall time | Note |
 |---|---|---|

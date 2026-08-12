@@ -85,6 +85,23 @@ CONFIG_HUGETLBFS=y
 CONFIG_CHECKPOINT_RESTORE=y # docker checkpoint
 ```
 
+**Docker Swarm additionally needs the IPVS sub-options** (added in a second
+build — see [07-dokploy.md](07-dokploy.md) §7). `CONFIG_IP_VS=y` alone is a trap:
+the core compiles in and `/proc/net/ip_vs` appears, but it cannot handle TCP or
+schedule anything, so Swarm virtual IPs resolve and then refuse connections.
+
+```
+CONFIG_IP_VS_PROTO_TCP=y
+CONFIG_IP_VS_PROTO_UDP=y
+CONFIG_IP_VS_RR=y          # the scheduler Swarm actually uses
+CONFIG_IP_VS_WRR=y
+CONFIG_IP_VS_SH=y
+CONFIG_IP_VS_LC=y
+CONFIG_IP_VS_NFCT=y        # provides /proc/sys/net/ipv4/vs/conntrack
+```
+
+`reference/gki_defconfig.docker.canonical` already contains all of these.
+
 To regenerate from scratch instead, [`scripts/apply-docker-configs.sh`](../scripts/apply-docker-configs.sh) strips any prior definition, appends all 21, and self-checks — then canonicalize per §5.2.
 
 ---

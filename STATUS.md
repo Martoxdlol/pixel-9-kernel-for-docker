@@ -1,6 +1,6 @@
 # Current status
 
-**Last updated:** 2026-08-11, after Docker and remote SSH were verified working and surviving reboots.
+**Last updated:** 2026-08-12, after Dokploy, Swarm VIPs and the whole stack were verified surviving reboots unattended.
 
 **Project goal achieved.** Docker 29.7.2 runs natively on the Pixel 8 with real containers on the phone's own kernel, and is driveable remotely over SSH.
 
@@ -29,6 +29,8 @@
 | **Container bridge networking** | full internet from containers (`apk add` works) |
 | **Docker Swarm** | manager active, overlay networks, services schedule |
 | **Dokploy** | `http://192.168.68.67:3000` → HTTP 200, container healthy |
+| **Swarm VIPs** | working — IPVS `FWM … rr → Masq` programmed; needed a kernel rebuild **and** a custom iptables |
+| **Whole stack after reboot** | unattended: `rules=6  dokploy:1/1  postgres:1/1  ui=200` in ~4 min |
 | **Traefik** | `dokploy-traefik` on :80/:443, no errors (needed the socket-path fix) |
 
 ### The decisive before/after
@@ -45,7 +47,7 @@ custom 6.1.124   /proc/self/ns/ = cgroup ipc mnt net pid pid_for_children
 
 1. **No resource limits.** Android keeps `cpu`/`cpuset`/`blkio` in cgroup v1, so the v2 root exposes only `pids`. `--memory`/`--cpus` do nothing. Fixing it means fighting `system_server` — not worth it.
 2. **`vfs` storage driver.** overlayfs refuses FBE-encrypted `/data`. Space-hungry and slow — Dokploy + Postgres alone took `/data/docker` from ~6 GB to **67 GB** (162 GB free).
-3. **Swarm virtual IPs (VIPs) do not forward.** `CONFIG_IP_VS=y` is set but every IPVS sub-option (`IP_VS_PROTO_TCP`, `IP_VS_RR`, …) is off, so VIPs resolve but refuse connections. Workaround: `--endpoint-mode dnsrr`. Proper fix is a kernel rebuild — see docs/07-dokploy.md §7.
+3. **Two custom binaries are load-bearing.** Swarm needs a kernel with the IPVS sub-options *and* an `iptables` built with `libxt_ipvs` (Android's lacks it, at `/data/docker/bin`). Both must be redone on any Docker or Android upgrade.
 4. **Bind-mounted volumes** will likely show garbled filenames under FBE. Not yet tested.
 5. **Patched Docker binaries** must be re-patched on upgrade (`scripts/patch-run-paths.py`).
 
@@ -73,6 +75,7 @@ custom 6.1.124   /proc/self/ns/ = cgroup ipc mnt net pid pid_for_children
 | On-device persistence | Magisk module `/data/adb/modules/dockerhost` |
 | Daemon log | `/data/docker/dockerd.log` |
 | Dokploy | UI `http://192.168.68.67:3000`, config `/data/dokploy` (bound at `/etc/dokploy`) |
+| Custom iptables | `/data/docker/bin/xtables-legacy-multi` (+ symlinks), lock at `/tmp/xtables.lock` |
 | SSH | `/data/ssh` (binary, host key, master authorized_keys), log `/data/ssh/dropbear.log` |
 | SSH runtime keys | `/debug_ramdisk/ssh/authorized_keys` — tmpfs, recreated each boot |
 | Phone IP | `192.168.68.67` (DHCP — set a static lease), alias `pixelphone` |
