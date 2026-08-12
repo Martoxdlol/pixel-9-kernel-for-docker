@@ -1,6 +1,6 @@
 # Current status
 
-**Last updated:** 2026-08-12, after Dokploy, Swarm VIPs and the whole stack were verified surviving reboots unattended.
+**Last updated:** 2026-08-12, after fixing a silent Traefik boot failure (stale runc state) found while debugging the first app deployment.
 
 **Project goal achieved.** Docker 29.7.2 runs natively on the Pixel 8 with real containers on the phone's own kernel, and is driveable remotely over SSH.
 
@@ -31,7 +31,9 @@
 | **Dokploy** | `http://192.168.68.67:3000` → HTTP 200, container healthy |
 | **Swarm VIPs** | working — IPVS `FWM … rr → Masq` programmed; needed a kernel rebuild **and** a custom iptables |
 | **Whole stack after reboot** | unattended: `rules=6  dokploy:1/1  postgres:1/1  ui=200` in ~4 min |
-| **Traefik** | `dokploy-traefik` on :80/:443, no errors (needed the socket-path fix) |
+| **Traefik** | `dokploy-traefik` on :80/:443 → 404 with no route, as expected (needed the socket-path fix) |
+| **Exec-root cleared at boot** | whole `/data/docker/run` wiped, not just `containerd/` — stale `runtime-runc/` had been killing Traefik on every reboot, silently |
+| **First app deployed** | Frigate 0.17 `healthy`, UI 200 on :5000 and :8971 — needed a `/config` volume ([07 §9a](docs/07-dokploy.md#9a-deploying-an-app-through-dokploy--worked-example-frigate)) |
 
 ### The decisive before/after
 
@@ -46,7 +48,7 @@ custom 6.1.124   /proc/self/ns/ = cgroup ipc mnt net pid pid_for_children
 ## Known limitations (by design or accepted)
 
 1. **No resource limits.** Android keeps `cpu`/`cpuset`/`blkio` in cgroup v1, so the v2 root exposes only `pids`. `--memory`/`--cpus` do nothing. Fixing it means fighting `system_server` — not worth it.
-2. **`vfs` storage driver.** overlayfs refuses FBE-encrypted `/data`. Space-hungry and slow — Dokploy + Postgres alone took `/data/docker` from ~6 GB to **67 GB** (162 GB free).
+2. **`vfs` storage driver.** overlayfs refuses FBE-encrypted `/data`. Space-hungry and slow — Dokploy + Postgres alone took `/data/docker` from ~6 GB to **67 GB** (162 GB free). Each **container** is also a full copy of its image, so a crash-looping container costs ~1 image per restart (a 4.57 GB Frigate left 5 dead copies). Bounded by Swarm's `--task-history-limit` (default 5), so ~22 GB here rather than runaway — but watch `df -h /data` when a deploy misbehaves.
 3. **Two custom binaries are load-bearing.** Swarm needs a kernel with the IPVS sub-options *and* an `iptables` built with `libxt_ipvs` (Android's lacks it, at `/data/docker/bin`). Both must be redone on any Docker or Android upgrade.
 4. **Bind-mounted volumes** will likely show garbled filenames under FBE. Not yet tested.
 5. **Patched Docker binaries** must be re-patched on upgrade (`scripts/patch-run-paths.py`).
@@ -87,6 +89,15 @@ ssh pixelphone 'docker run --rm --net=host alpine uname -rm'
 adb shell docker version --format '{{.Server.Version}}'
 adb shell docker run --rm --net=host alpine uname -rm
 adb shell /debug_ramdisk/su -c 'getenforce; pgrep -x dockerd >/dev/null && echo dockerd running'
+
+# Check the reverse proxy too -- a dead Traefik is invisible to everything above
+curl -s -o /dev/null -w 'traefik=%{http_code}\n' http://192.168.68.67:80/    # 404 = healthy
+curl -s -o /dev/null -w 'dokploy=%{http_code}\n' http://192.168.68.67:3000/  # 200
+ssh pixelphone 'docker ps --format "{{.Names}}\t{{.Status}}"'                # nothing missing?
 ```
+
+Traefik answering **404** on a bare `/` is correct — it is up with no route
+matching a request that carries no `Host` header. Connection-refused is failure.
+It went down for 15 hours without any other check noticing ([07 §7a](docs/07-dokploy.md#7a-four-boot-persistence-bugs-found-while-validating)).
 
 **Housekeeping:** delete the plaintext SSH password file at the repo root if it still exists — key auth replaced it and `.gitignore` excludes it, but it should not persist on disk.

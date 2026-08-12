@@ -9,7 +9,6 @@ setenforce 0
 # /tmp is tmpfs, cleared each boot. Binaries were byte-patched /run/* -> /tmp/*
 # and /var/* -> /tmp/* because Android's / is read-only with no /run and no /var.
 mkdir -p /tmp/docker/plugins /tmp/containerd /tmp/runc /tmp/lib/docker /tmp/run
-mkdir -p /data/docker/data /data/docker/run
 
 # Dokploy and friends expect a writable /etc/dokploy. /etc -> /system/etc is
 # read-only; the Magisk module supplies the empty dir, we bind a writable one.
@@ -21,12 +20,25 @@ mkdir -p /data/dokploy
   cat /system/etc/security/cacerts/* > /data/docker/ca-certificates.crt 2>/dev/null
 
 # --exec-root is on persistent /data, but on a normal Linux it lives in /var/run
-# (tmpfs, cleared at boot). So pidfiles and containerd state survive a reboot and
-# dockerd refuses to start: "process with PID N is still running" once that PID
-# is reused, or "timeout waiting for containerd to start". Clear them.
-rm -f /data/docker/docker.pid
-find /data/docker/run -name '*.pid' -delete 2>/dev/null
-rm -rf /data/docker/run/containerd 2>/dev/null
+# (tmpfs, cleared at boot). EVERYTHING under it is runtime state that must not
+# outlive a boot:
+#   *.pid              -> "process with PID N is still running", once reused
+#   containerd/        -> "timeout waiting for containerd to start"
+#   runtime-runc/moby/ -> runc create: "container with given ID already exists"
+#   netns/, libnetwork/-> stale namespace binds and sandbox state
+# The runtime-runc case is the subtle one: it does not stop dockerd, so the boot
+# looks clean. It kills individual containers whose restart policy fires before
+# the stale state is gone -- dokploy-traefik died on every reboot this way,
+# leaving 80/443 dead while everything else looked healthy. Deleting only
+# containerd/ (as we did before) is not enough.
+# So wipe the whole exec-root, which is exactly what a tmpfs /var/run gives you.
+# Guarded on dockerd being down, so re-running this script cannot nuke a live
+# daemon's state. -x, not -f: `pgrep -f dockerd` also matches this script.
+if ! pgrep -x dockerd > /dev/null 2>&1; then
+  rm -f /data/docker/docker.pid
+  rm -rf /data/docker/run
+fi
+mkdir -p /data/docker/data /data/docker/run
 rm -f /tmp/xtables.lock
 
 # /data/docker/bin first: dockerd must use OUR iptables (Android's lacks the

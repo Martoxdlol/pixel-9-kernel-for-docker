@@ -264,10 +264,11 @@ and the VIP that was closed is open:
 
 ---
 
-## 7a. Three boot-persistence bugs found while validating
+## 7a. Four boot-persistence bugs found while validating
 
-Rebooting repeatedly to verify the fix exposed three latent bugs, all now fixed
-in [`scripts/device/service.sh`](../scripts/device/service.sh):
+Rebooting repeatedly to verify the fix exposed three latent bugs; a fourth
+surfaced later, in production. All are fixed in
+[`scripts/device/service.sh`](../scripts/device/service.sh):
 
 1. **Stale pidfiles.** `--exec-root` points at persistent `/data`, but on a
    normal Linux it lives in `/var/run` — a tmpfs cleared at boot. So
@@ -287,11 +288,41 @@ in [`scripts/device/service.sh`](../scripts/device/service.sh):
    Magisk's service returns, that subshell dies — silently leaving containers
    with no network. It is now a separate script launched with `setsid`.
 
+4. **⚠️ Bug 1's fix was incomplete, and the remainder was silent.** Clearing
+   `run/containerd` left `run/runtime-runc/` — the runc shim's per-container
+   state — behind. On the next reboot `dokploy-traefik` failed with
+   `runc create failed: container with given ID already exists` and, once
+   `restart: always` exhausted its retries, stayed down. **dockerd itself was
+   healthy**, so every check above still passed: `docker ps` looked right, the
+   Dokploy UI answered 200, the boot script reported success. Ports 80/443 were
+   dead for **15 hours** before anyone noticed, and it was found only while
+   debugging something unrelated.
+
+   Two details make this hard to diagnose. The container's recorded
+   `State.Error` reads like a live problem but is a fossil from boot — a manual
+   `docker start dokploy-traefik` succeeds immediately, with no cleanup, because
+   the stale directory only had to win the race *once*. And the stale ID is
+   often not the failing container's current ID, so grepping the state directory
+   for it finds nothing.
+
+   Fixed by wiping the entire exec-root at boot rather than named
+   subdirectories, guarded on `pgrep -x dockerd` so re-running the script cannot
+   destroy a live daemon's state. See [lesson H1a](00-lessons.md#h1a-the-same-bug-again-one-directory-over--and-this-time-silent-).
+
 Validated by a clean reboot with nothing run by hand:
 
 ```
 rules=6   dokploy:1/1  dokploy-postgres:1/1   ui=200      (~4 min after boot)
 ```
+
+**Add Traefik to that check.** Every symptom above was invisible to it:
+
+```
+curl -s -o /dev/null -w '%{http_code}' http://<phone>:80/     # 404 = healthy
+```
+
+`404` is the *correct* healthy response — Traefik is up and simply has no route
+matching a bare `/` without a `Host` header. Connection-refused is the failure.
 
 ---
 
@@ -333,6 +364,74 @@ sh /data/dokploy-install.sh
 | **Disk** | **`/data/docker` grew from ~6 GB to 67 GB**; 162 GB free |
 
 That disk figure is the real cost. With `vfs` every image layer is a full copy, so Postgres + Dokploy alone consumed ~60 GB. Each additional app Dokploy deploys will be similarly expensive. Watch free space.
+
+---
+
+## 9a. Deploying an app through Dokploy — worked example (Frigate)
+
+The first real app exposed three things that will bite any deployment here.
+None of them are Android-specific; they are just easy to miss.
+
+**1. A missing config mount looks like an app bug.** Frigate crash-looped with
+
+```
+FileNotFoundError: [Errno 2] No such file or directory: '/config/config.yaml'
+```
+
+Frigate creates its own config on first start, but only into a `/config` that
+already exists — and `/config` **is not in the image**. Confirmed directly:
+
+```bash
+docker run --rm --entrypoint sh <image> -c 'ls -ld /config'
+# ls: cannot access '/config': No such file or directory
+```
+
+With a volume mounted there it comes up `healthy` and writes `config.yaml`,
+`frigate.db` and a JWT secret itself. **Check whether a directory the app writes
+to exists in the image before assuming the app is misconfigured.**
+
+**2. Nothing is published unless you say so.** A Dokploy app with no domain gets
+no Traefik labels *and* no published ports:
+
+```
+EndpointSpec: {"Mode":"vip"}      # no Ports array
+Networks:     dokploy-network      # overlay only
+```
+
+The `5000/tcp, 8554-8555/tcp` shown by `docker ps` is the image's `EXPOSE`
+metadata — documentation, not a binding. Add ports under **Advanced → Ports**
+(published / target / protocol). Dokploy's own service uses
+`PublishMode: host`, which is the mode to prefer here: it skips ingress and
+IPVS entirely, so it does not depend on §7's fixes holding.
+
+**3. Swarm has no `shm_size`.** `docker service create` has no such flag, so
+neither does Dokploy. Frigate is fine with the 64 MB default while it has no
+cameras, but camera buffers need more. The workaround is a tmpfs mount at
+`/dev/shm` (Swarm does support `--mount type=tmpfs`), which Dokploy's mount UI
+does not currently expose — expect to set that on the service directly.
+
+Worked settings, for Frigate 0.17 with no cameras yet:
+
+| Where | Setting |
+|---|---|
+| Advanced → Volumes | **Volume Mount**, name `frigate-config`, path `/config` |
+| Advanced → Volumes | **Volume Mount**, name `frigate-media-storage`, path `/media/frigate` |
+| Advanced → Ports | `8971 → 8971` tcp — authenticated UI, **HTTPS** |
+| Advanced → Ports | `5000 → 5000` tcp — *unauthenticated*, LAN only, optional |
+| Advanced → Ports | `8554` tcp (RTSP), `8555` tcp+udp (WebRTC) — only if used |
+
+Port 8971 is TLS with a self-signed cert: `https://<phone>:8971`. Plain HTTP to
+it returns `400`. Frigate prints a generated admin password **once**, in the
+first-boot log:
+
+```
+***    Created a default user:                       ***
+***    User: admin                                   ***
+***    Password: <32 hex chars>                      ***
+```
+
+That password lives in the `/config` volume's database, so it survives redeploys
+and will not be reprinted. Capture it on first start, then change it in the UI.
 
 ---
 

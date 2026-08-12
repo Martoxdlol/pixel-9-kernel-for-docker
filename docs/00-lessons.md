@@ -338,6 +338,28 @@ Patch `containerd-shim-runc-v2` too — it fails *later*, at container creation,
 
 **Kernel support present ≠ mount will succeed.** The filesystem underneath matters.
 
+### F2a. Under `vfs`, a crash-looping container is a disk-space leak
+
+"Every layer is a full copy" has a consequence that only shows up in production:
+under `vfs` each **container** also gets a full copy of the image. A container
+that crash-loops therefore rewrites the whole image to disk on every restart. A
+misconfigured Frigate (image **4.57 GB**) restarting every ~4 minutes left five
+dead containers behind at roughly 4.5 GB each.
+
+Under `overlay2` that is free, so the instinct that a restart loop is merely
+noisy does not transfer — here it is a slow `dd` to `/data`.
+
+It is **bounded, not runaway**, and it is worth knowing why before you panic:
+Swarm's `--task-history-limit` (default 5) caps retained task containers per
+service and reaps the rest. Free space was observed *recovering* on its own
+(74 → 79 GB) mid-loop. So the exposure is about `limit × image size` — ~22 GB
+here — which matters on a phone but will not fill the disk unattended.
+
+```sh
+docker ps -a --filter status=exited -q | wc -l   # dead containers still on disk
+df -h /data
+```
+
 ### F3. Go binaries need `/etc/resolv.conf`, which Android lacks
 
 `lookup … on [::1]:53: connection refused` — Go's resolver falls back to localhost. `--dns` configures *containers*, not the daemon's own image pulls. Fix with a **Magisk module** (`system/etc/resolv.conf`): magic mount is the correct way to add files to read-only `/system`, and it persists.
@@ -518,6 +540,47 @@ were fine purely because those PIDs happened not to be reused. Clear
 **Generalisation:** when a Linux daemon expects part of its state on tmpfs and
 you relocate it to persistent storage, you inherit a stale-state bug that only
 appears sometimes.
+
+### H1a. The same bug again, one directory over — and this time silent ⚠️
+
+The H1 fix cleared `docker.pid`, `*.pid` and `run/containerd`. It missed
+`run/runtime-runc/`, which is where containerd's runc shim keeps per-container
+state. On the next reboot `dokploy-traefik` died instantly and stayed dead:
+
+```
+failed to create shim task: OCI runtime create failed:
+runc create failed: container with given ID already exists
+```
+
+What makes this one nastier than H1 is that **the daemon is fine**. dockerd
+starts, `docker ps` looks healthy, the other services come up, the boot script
+reports success. Only one container is missing. Traefik had been down for
+**15 hours** — ports 80/443 dead — and nothing surfaced it; it was found only
+while debugging an unrelated problem. H1 announced itself by refusing to boot;
+H1a just quietly removes a container from your stack.
+
+Second-order effect worth noting: Docker's `restart: always` **gives up** after
+its retry budget. The stale directory only has to win the race at boot; once
+Docker stops retrying, the container stays down for good even though a manual
+`docker start` succeeds immediately. That is why the recorded `State.Error`
+looked current but was actually a fossil from boot — starting it by hand worked
+on the first try, with no cleanup at all.
+
+The fix is to stop patching individual subdirectories and reproduce what a
+tmpfs `/var/run` actually gives you — an **empty exec-root**:
+
+```sh
+if ! pgrep -x dockerd > /dev/null 2>&1; then   # -x, see H4
+  rm -f /data/docker/docker.pid
+  rm -rf /data/docker/run
+fi
+mkdir -p /data/docker/run
+```
+
+**Generalisation:** when you find stale-state corruption in a relocated runtime
+directory, do not delete the subdirectory that happened to break. Clear the
+whole thing, because you have almost certainly only found the first of several
+— we shipped a partial fix and it cost a silent 15-hour outage.
 
 ### H2. `nohup` is not enough; use `setsid`
 
