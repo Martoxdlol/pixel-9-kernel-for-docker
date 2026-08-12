@@ -26,6 +26,9 @@
 | Auto-OTA disabled | `ota_disable_automatic_update` → `1` |
 | **SSH server** | Dropbear 2026.94, port 8022, key-only, autostarts |
 | **Docker driven remotely over SSH** | verified after reboot, no adb/cable |
+| **Container bridge networking** | full internet from containers (`apk add` works) |
+| **Docker Swarm** | manager active, overlay networks, services schedule |
+| **Dokploy** | `http://192.168.68.67:3000` → HTTP 200 `/register`, container healthy |
 
 ### The decisive before/after
 
@@ -40,8 +43,8 @@ custom 6.1.124   /proc/self/ns/ = cgroup ipc mnt net pid pid_for_children
 ## Known limitations (by design or accepted)
 
 1. **No resource limits.** Android keeps `cpu`/`cpuset`/`blkio` in cgroup v1, so the v2 root exposes only `pids`. `--memory`/`--cpus` do nothing. Fixing it means fighting `system_server` — not worth it.
-2. **`vfs` storage driver.** overlayfs refuses FBE-encrypted `/data`. Space-hungry, slow pulls.
-3. **`--net=host` only.** Bridge networking needs manual iptables rules; the kernel bits (`BRIDGE_NETFILTER`, `VXLAN`, `MACVLAN`, `IPVLAN`) are compiled in, so it is achievable.
+2. **`vfs` storage driver.** overlayfs refuses FBE-encrypted `/data`. Space-hungry and slow — Dokploy + Postgres alone took `/data/docker` from ~6 GB to **67 GB** (162 GB free).
+3. **Swarm virtual IPs (VIPs) do not forward.** `CONFIG_IP_VS=y` is set but every IPVS sub-option (`IP_VS_PROTO_TCP`, `IP_VS_RR`, …) is off, so VIPs resolve but refuse connections. Workaround: `--endpoint-mode dnsrr`. Proper fix is a kernel rebuild — see docs/07-dokploy.md §7.
 4. **Bind-mounted volumes** will likely show garbled filenames under FBE. Not yet tested.
 5. **Patched Docker binaries** must be re-patched on upgrade (`scripts/patch-run-paths.py`).
 
@@ -68,6 +71,7 @@ custom 6.1.124   /proc/self/ns/ = cgroup ipc mnt net pid pid_for_children
 | On-device Docker | binaries `/data/docker/bin`, data `/data/docker/data`, socket `/data/docker/docker.sock` |
 | On-device persistence | Magisk module `/data/adb/modules/dockerhost` |
 | Daemon log | `/data/docker/dockerd.log` |
+| Dokploy | UI `http://192.168.68.67:3000`, config `/data/dokploy` (bound at `/etc/dokploy`) |
 | SSH | `/data/ssh` (binary, host key, master authorized_keys), log `/data/ssh/dropbear.log` |
 | SSH runtime keys | `/debug_ramdisk/ssh/authorized_keys` — tmpfs, recreated each boot |
 | Phone IP | `192.168.68.67` (DHCP — set a static lease), alias `pixelphone` |

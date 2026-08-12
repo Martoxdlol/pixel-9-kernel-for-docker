@@ -1,19 +1,22 @@
 #!/system/bin/sh
-# Native Docker + SSH on Pixel 8 (shiba) - boot setup.
-# Magisk late_start service, runs as root.
+# Native Docker (+Swarm) + SSH on Pixel 8 (shiba). Magisk late_start, root.
 i=0
 while [ "$(getprop sys.boot_completed)" != "1" ] && [ $i -lt 120 ]; do sleep 2; i=$((i+1)); done
 sleep 5
 
-# Docker's labelling does not map onto Android's SELinux policy.
 setenforce 0
 
-# /tmp is tmpfs and cleared each boot. The docker/containerd/runc binaries were
-# byte-patched /run/* -> /tmp/* because Android's / is read-only and has no /run.
-mkdir -p /tmp/docker/plugins /tmp/containerd /tmp/runc
+# /tmp is tmpfs, cleared each boot. Binaries were byte-patched /run/* -> /tmp/*
+# and /var/* -> /tmp/* because Android's / is read-only with no /run and no /var.
+mkdir -p /tmp/docker/plugins /tmp/containerd /tmp/runc /tmp/lib/docker /tmp/run
 mkdir -p /data/docker/data /data/docker/run
 
-# Go's TLS stack does not read Android's hash-named cert store; use a bundle.
+# Dokploy and friends expect a writable /etc/dokploy. /etc -> /system/etc is
+# read-only; the Magisk module supplies the empty dir, we bind a writable one.
+mkdir -p /data/dokploy
+[ -d /system/etc/dokploy ] && mountpoint -q /system/etc/dokploy || \
+  mount --bind /data/dokploy /system/etc/dokploy 2>/dev/null
+
 [ -s /data/docker/ca-certificates.crt ] || \
   cat /system/etc/security/cacerts/* > /data/docker/ca-certificates.crt 2>/dev/null
 
@@ -21,31 +24,49 @@ export PATH=/data/docker/bin:$PATH
 export SSL_CERT_FILE=/data/docker/ca-certificates.crt
 export SSL_CERT_DIR=/system/etc/security/cacerts
 
+# NOTE: bridge + iptables are ENABLED (no --bridge=none/--iptables=false).
+# Swarm requires them, and they work on Android once the routing rules below
+# are in place.
 nohup /data/docker/bin/dockerd \
   --data-root /data/docker/data \
   --exec-root /data/docker/run \
   --host unix:///data/docker/docker.sock \
   --pidfile /data/docker/docker.pid \
-  --iptables=false --ip6tables=false \
-  --bridge=none \
   --storage-driver vfs \
   >> /data/docker/dockerd.log 2>&1 &
 
+# Android uses policy routing: the default route lives in `table wlan0`, the
+# main table has none, and the rule list ends in `32000: from all unreachable`.
+# Container traffic therefore matches no rule in EITHER direction.
+#   from <subnet> lookup wlan0 -> egress finds the default route
+#   to   <subnet> lookup main  -> replies find their way back to the bridge
+( # `table wlan0` only exists once Wi-Fi associates; a fixed sleep loses the
+  # race and `ip rule add ... lookup wlan0` silently fails. Poll for it.
+  n=0
+  while [ $n -lt 90 ]; do
+    ip route show table wlan0 2>/dev/null | grep -q '^default' && break
+    sleep 2; n=$((n+1))
+  done
+  for net in 172.17.0.0/16 172.18.0.0/16 10.0.0.0/8; do
+    ip rule del from $net lookup wlan0 2>/dev/null
+    ip rule add from $net lookup wlan0 priority 15000
+    ip rule del to $net lookup main 2>/dev/null
+    ip rule add to $net lookup main priority 14999
+  done
+) &
+
 # ---- SSH (dropbear, key-only) -------------------------------------------
-# Dropbear refuses an authorized_keys path whose parents are not root-owned and
-# group/other-unwritable. Android's /data is system:system drwxrwx--x, so the
-# runtime copy lives under /debug_ramdisk (root:root drwx--x--x). That is tmpfs,
-# so it must be recreated every boot from the persistent copy in /data/ssh.
+# Dropbear rejects an authorized_keys path whose parents are not root-owned and
+# group/other-unwritable. /data is system:system drwxrwx--x, so the runtime copy
+# lives under /debug_ramdisk (root:root drwx--x--x), which is tmpfs.
 if [ -x /data/ssh/bin/dropbear ]; then
   mkdir -p /debug_ramdisk/ssh
   cp /data/ssh/authorized_keys /debug_ramdisk/ssh/authorized_keys
   chown -R 0:0 /debug_ramdisk/ssh
   chmod 700 /debug_ramdisk/ssh
   chmod 600 /debug_ramdisk/ssh/authorized_keys
-  /data/ssh/bin/dropbear \
-    -p 8022 \
+  /data/ssh/bin/dropbear -p 8022 \
     -r /data/ssh/dropbear_ed25519_host_key \
     -D /debug_ramdisk/ssh \
-    -P /data/ssh/dropbear.pid \
-    >> /data/ssh/dropbear.log 2>&1 &
+    -P /data/ssh/dropbear.pid >> /data/ssh/dropbear.log 2>&1 &
 fi

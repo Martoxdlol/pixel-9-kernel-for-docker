@@ -25,10 +25,13 @@ PID1=sh kernel=6.1.124-android14-11
 | Survives reboot unattended | ✅ verified twice |
 | `docker` usable as plain shell user | ✅ |
 | **Remote access over SSH** (Dropbear, key-only, port 8022) | ✅ [docs/06-remote-ssh.md](docs/06-remote-ssh.md) |
+| **Container bridge networking + internet** | ✅ needed Android policy-routing rules |
+| **Docker Swarm** (overlay networks, services) | ✅ VIPs limited — see [docs/07-dokploy.md](docs/07-dokploy.md) §7 |
+| **Dokploy PaaS** at `:3000` | ✅ [docs/07-dokploy.md](docs/07-dokploy.md) |
 
 Real containerization, proven: container `PID 1 = sh` in `pid:[4026536998]` vs host `init` in `pid:[4026531836]`, both on the phone's own kernel.
 
-Not working: resource limits (`--memory`/`--cpus`) and bridge networking — see [docs/05-docker-userland.md](docs/05-docker-userland.md) §8.
+Not working: resource limits (`--memory`/`--cpus`), and Swarm **virtual IPs** (IPVS sub-options missing from the kernel — use `--endpoint-mode dnsrr`). Bridge networking now works.
 
 Live detail: [STATUS.md](STATUS.md)
 
@@ -67,6 +70,7 @@ docs/
   04-restore.md            restore-to-stock plan, 5 tiers
   05-docker-userland.md    root, dockerd, and the 6 Android-specific fixes
   06-remote-ssh.md         Dropbear build + the authorized_keys path problem
+  07-dokploy.md            Swarm on Android, policy routing, IPVS limits, Dokploy
 scripts/
   apply-docker-configs.sh  patch the GKI defconfig (idempotent, self-checking)
   build-pipeline.sh        gated build: config → verify → compile
@@ -149,6 +153,12 @@ ssh pixelphone 'docker run --rm --net=host alpine uname -rm'
 
 Dropbear on port 8022, key-only auth, autostarted by the same Magisk module.
 Build and setup: [docs/06-remote-ssh.md](docs/06-remote-ssh.md).
+
+### Dokploy (self-hosted PaaS)
+
+Running at **http://192.168.68.67:3000**. It requires Docker Swarm, which needed
+policy-routing rules, a `/var` patch and a writable `/etc/dokploy`.
+Full write-up: [docs/07-dokploy.md](docs/07-dokploy.md).
 
 ### Restore to stock
 

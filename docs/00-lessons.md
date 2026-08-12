@@ -360,15 +360,61 @@ Android keeps `cpu`, `cpuset` and `blkio` in cgroup **v1**, so the v2 root expos
 
 `CONFIG_CGROUP_PIDS=y` from our kernel is why `pids` appears at all; on stock, `cgroup.controllers` was **empty**.
 
-### F8. `pkill -f <name>` kills your own shell
+### F8. Enabling a kernel option is not the same as enabling the feature
+
+`CONFIG_IP_VS=y` was set because Docker's `check-config.sh` asks for
+`NETFILTER_XT_MATCH_IPVS`. But the IPVS **sub-options are separate and default
+to off**:
+
+```
+CONFIG_IP_VS=y                          <- core present, /proc/net/ip_vs exists
+# CONFIG_IP_VS_PROTO_TCP is not set     <- cannot handle TCP
+# CONFIG_IP_VS_RR is not set            <- no scheduler
+```
+
+The result is worse than the feature being absent: everything *looks* enabled,
+`/proc/net/ip_vs` exists, and Docker Swarm happily assigns virtual IPs that
+silently never forward. Symptom: DNS resolves the service name, the container is
+healthy, the overlay data plane works by direct container IP — but TCP to the VIP
+is refused.
+
+**When enabling a kernel subsystem, enable its protocol and algorithm
+sub-options too, then verify the feature end to end rather than grepping for the
+parent symbol.**
+
+### F9. Android policy routing silently drops container traffic
+
+Docker's iptables can be entirely correct — `ip_forward=1`, MASQUERADE counters
+incrementing, `DOCKER-FORWARD` showing `ACCEPT` — and containers still have no
+network. Android has **no default route in the main table** (it lives in
+`table wlan0`) and its rule list ends in `32000: from all unreachable`.
+Forwarded packets (`iif docker0`, not `iif lo`) match nothing.
+
+Needs a rule in **each direction**:
+
+```bash
+ip rule add from <subnet> lookup wlan0 priority 15000   # egress
+ip rule add to   <subnet> lookup main  priority 14999   # replies
+```
+
+Diagnose with `ip route get <dst> from <container-ip> iif docker0` rather than
+reading iptables counters — the counters look healthy either way.
+
+### F10. `--mount-add` and `--mount-rm` for the same target cancel out
+
+`docker service update --mount-rm X --mount-add ...target=X` applies the **add
+first and the remove second**, leaving no mount at all — silently. Do them in
+separate commands.
+
+### F11. `pkill -f <name>` kills your own shell
 
 `pkill -f dockerd` matched the `su -c` command line that *contained* the word and killed the session — output was a bare `Terminated`. Use `pkill -x` (exact process name) inside scripts that mention the process they are killing.
 
-### F9. Do not nest heredocs inside `su -c`
+### F12. Do not nest heredocs inside `su -c`
 
 An early boot script came out as `[ \"$(getprop sys.boot_completed)\" = 1 ]` with literal backslash-quotes. It is *syntactically valid*, so `sh -n` reported OK, but it compares `"1"` to `1` and loops forever. Write the script locally, `adb push` it, then `cp` it into place.
 
-### F10. Verify GUI taps against a fresh screenshot of the current screen
+### F13. Verify GUI taps against a fresh screenshot of the current screen
 
 Reusing coordinates from an earlier screen turned on Magisk's "Restrict root capabilities" — the Magisk settings screen has no bottom navigation bar, so a tap aimed at a tab landed on a toggle. Screenshot, locate, tap, then screenshot again to confirm. Better still, hand GUI steps to the human.
 
