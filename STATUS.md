@@ -34,6 +34,7 @@
 | **Traefik** | `dokploy-traefik` on :80/:443 → 404 with no route, as expected (needed the socket-path fix) |
 | **Exec-root cleared at boot** | whole `/data/docker/run` wiped, not just `containerd/` — stale `runtime-runc/` had been killing Traefik on every reboot, silently |
 | **First app deployed** | Frigate 0.17 `healthy`, UI 200 on :5000 and :8971 — needed a `/config` volume ([07 §9a](docs/07-dokploy.md#9a-deploying-an-app-through-dokploy--worked-example-frigate)) |
+| **Desktop mode on external monitor** | 2560x1600 workspace, correct aspect, cutout hidden, 3-button nav ([08](docs/08-desktop-display.md)) |
 
 ### The decisive before/after
 
@@ -52,6 +53,8 @@ custom 6.1.124   /proc/self/ns/ = cgroup ipc mnt net pid pid_for_children
 3. **Two custom binaries are load-bearing.** Swarm needs a kernel with the IPVS sub-options *and* an `iptables` built with `libxt_ipvs` (Android's lacks it, at `/data/docker/bin`). Both must be redone on any Docker or Android upgrade.
 4. **Bind-mounted volumes** will likely show garbled filenames under FBE. Not yet tested.
 5. **Patched Docker binaries** must be re-patched on upgrade (`scripts/patch-run-paths.py`).
+6. **External display signal is capped at 1920x1080.** The monitor advertises 2560x1600 and 2560x1440 in its EDID, but the link has no DSC (`fec_dsc_not_supported`), so the driver drops every mode above ~205 MHz pixel clock. A cable swap was tested and changed nothing. The 2560x1600 desktop is real workspace, not real sharpness ([08](docs/08-desktop-display.md) §2–4).
+7. **Desktop geometry does not survive a reboot.** `wm size`, `wm density` and the rotation lock are runtime overrides; after a restart the monitor is back to a stretched 16:9 image. The cutout and navigation overlays *do* persist. Not yet folded into `service.sh` ([08](docs/08-desktop-display.md) §7).
 
 ---
 
@@ -81,6 +84,9 @@ custom 6.1.124   /proc/self/ns/ = cgroup ipc mnt net pid pid_for_children
 | SSH | `/data/ssh` (binary, host key, master authorized_keys), log `/data/ssh/dropbear.log` |
 | SSH runtime keys | `/debug_ramdisk/ssh/authorized_keys` — tmpfs, recreated each boot |
 | Phone IP | `192.168.68.67` (DHCP — set a static lease), alias `pixelphone` |
+| External monitor | ViewSonic **TD1656-2K**, native 2560x1600 (16:10), USB-C DP alt mode |
+| Desktop geometry | display 0 override `1600x2560` natural → **2560x1600** landscape, density 240, rotation locked |
+| External frames | logical `1920x1200`, physical `1920x1080` — the 0.9 squish that cancels the panel's 1.111 stretch |
 
 ### Quick health check
 

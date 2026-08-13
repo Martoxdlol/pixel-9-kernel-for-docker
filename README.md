@@ -28,6 +28,7 @@ PID1=sh kernel=6.1.124-android14-11
 | **Container bridge networking + internet** | ✅ needed Android policy-routing rules |
 | **Docker Swarm** (overlay networks, services, **working VIPs**) | ✅ [docs/07-dokploy.md](docs/07-dokploy.md) §7 |
 | **Dokploy PaaS** at `:3000` | ✅ [docs/07-dokploy.md](docs/07-dokploy.md) |
+| **Desktop mode on an external monitor** (2560x1600, correct geometry) | ✅ [docs/08-desktop-display.md](docs/08-desktop-display.md) — output signal capped at 1080p by the link |
 
 Real containerization, proven: container `PID 1 = sh` in `pid:[4026536998]` vs host `init` in `pid:[4026531836]`, both on the phone's own kernel.
 
@@ -71,6 +72,7 @@ docs/
   05-docker-userland.md    root, dockerd, and the 6 Android-specific fixes
   06-remote-ssh.md         Dropbear build + the authorized_keys path problem
   07-dokploy.md            Swarm on Android, policy routing, IPVS limits, Dokploy
+  08-desktop-display.md    desktop mode on an external monitor; EDID, DSC, scaling
 scripts/
   apply-docker-configs.sh  patch the GKI defconfig (idempotent, self-checking)
   build-pipeline.sh        gated build: config → verify → compile
