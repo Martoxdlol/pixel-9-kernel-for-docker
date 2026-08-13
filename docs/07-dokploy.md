@@ -410,12 +410,79 @@ cameras, but camera buffers need more. The workaround is a tmpfs mount at
 `/dev/shm` (Swarm does support `--mount type=tmpfs`), which Dokploy's mount UI
 does not currently expose — expect to set that on the service directly.
 
+**4. Enabling recording is a config change, not a UI toggle.** Frigate's
+"Enable recording" button cannot turn recording on if the config never enabled
+it. Every click logs, and nothing else happens:
+
+```
+frigate.comms.dispatcher ERROR : Recordings must be enabled in the config to be turned on via MQTT.
+```
+
+The toggle only switches recording off/on for a camera that already has a
+`record:` block. Per the [docs](https://docs.frigate.video/configuration/record),
+continuous recording is **disabled by default** even after `enabled: true` —
+without a `continuous.days`, you get event clips only, not 24/7 footage:
+
+```yaml
+    record:
+      enabled: true
+      continuous:
+        days: 1
+      alerts:
+        retain:
+          days: 14
+```
+
+Size it from a measurement, not from the camera's advertised bitrate. Estimating
+from "~4 Mbps main stream" predicted ~43 GB/day; the actual figure for this
+camera, measured off the first segments, was **~7.6 GB/day**:
+
+```
+15 segments, 13 MB, spanning 48:45 -> 51:12  =  147 s
+13 MB / 147 s  =>  ~7.6 GB/day
+```
+
+Roughly 6x lower, because the camera does not sustain its peak bitrate on a
+mostly-static scene. Let it run a few minutes and measure `du -sh` before
+choosing a retention — `/data` is shared with every `vfs` image copy, so an
+over-generous retention takes Docker and Dokploy down with it when it fills.
+
+**5. Recording to Android shared storage works — via a bind mount of the real
+path.** `/sdcard` and `/storage/emulated/0` are a FUSE view; bind-mount the
+backing directory `/data/media/0/<dir>` instead. Verified working end to end:
+
+```
+readlink /proc/self/ns/mnt  ==  readlink /proc/1/ns/mnt   # same mount namespace
+docker run -v /data/media/0/FrigateTest:/test alpine ...  # container write succeeds
+ls -lZ  ->  root media_rw u:object_r:media_rw_data_file:s0
+ls /storage/emulated/0/FrigateTest/  ->  test.txt         # visible to Android
+```
+
+**Filenames are not garbled** — this closes the open FBE question in STATUS.md
+limitation 4. Files inherit the `media_rw` group and the correct SELinux label
+from the parent directory's setgid bit, so Android treats them as ordinary
+shared-storage files.
+
+Two traps. `cp -a` when seeding the directory **drops the setgid bit and the
+group**, leaving `root:root drwxr-xr-x`; fix with `chown -R root:media_rw` and
+`chmod 2770` on directories or Android apps lose access. And files written by
+dockerd bypass MediaProvider, so **MediaStore does not index them** — browsing
+to the folder works, but Gallery/Videos categories need a media scan.
+
+**6. Under `vfs`, a config change is not live until the new container is.** A
+Dokploy redeploy shows `Preparing` for *minutes* while the image is copied
+(watch `df -h /data` climb by the image size). The old container keeps serving,
+and because `/config` is a shared volume it can even *read* the new file — but
+Frigate parses its config only at startup, so the fix appears to have failed.
+Check `docker service ps <svc>` and the container ID before concluding anything
+is broken.
+
 Worked settings, for Frigate 0.17 with no cameras yet:
 
 | Where | Setting |
 |---|---|
 | Advanced → Volumes | **Volume Mount**, name `frigate-config`, path `/config` |
-| Advanced → Volumes | **Volume Mount**, name `frigate-media-storage`, path `/media/frigate` |
+| Advanced → Volumes | **Bind Mount**, host `/data/media/0/Frigate`, path `/media/frigate` — recordings land in Android's *Internal storage → Frigate*. A **Volume Mount** works too, but is invisible outside Docker |
 | Advanced → Ports | `8971 → 8971` tcp — authenticated UI, **HTTPS** |
 | Advanced → Ports | `5000 → 5000` tcp — *unauthenticated*, LAN only, optional |
 | Advanced → Ports | `8554` tcp (RTSP), `8555` tcp+udp (WebRTC) — only if used |

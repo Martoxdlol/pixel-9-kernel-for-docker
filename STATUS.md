@@ -1,6 +1,6 @@
 # Current status
 
-**Last updated:** 2026-08-12, after fixing a silent Traefik boot failure (stale runc state) found while debugging the first app deployment.
+**Last updated:** 2026-08-13, after getting Frigate recording to Android shared storage — which also settled whether bind mounts survive FBE (they do).
 
 **Project goal achieved.** Docker 29.7.2 runs natively on the Pixel 8 with real containers on the phone's own kernel, and is driveable remotely over SSH.
 
@@ -35,6 +35,7 @@
 | **Exec-root cleared at boot** | whole `/data/docker/run` wiped, not just `containerd/` — stale `runtime-runc/` had been killing Traefik on every reboot, silently |
 | **First app deployed** | Frigate 0.17 `healthy`, UI 200 on :5000 and :8971 — needed a `/config` volume ([07 §9a](docs/07-dokploy.md#9a-deploying-an-app-through-dokploy--worked-example-frigate)) |
 | **Desktop mode on external monitor** | 2560x1600 workspace, correct aspect, cutout hidden, 3-button nav ([08](docs/08-desktop-display.md)) |
+| **Recording to Android storage** | Frigate writes to `/storage/emulated/0/Frigate/recordings/…` via a bind mount of `/data/media/0/Frigate` — visible in Android, filenames intact, correct `media_rw` label ([07 §9a](docs/07-dokploy.md#9a-deploying-an-app-through-dokploy--worked-example-frigate)) |
 
 ### The decisive before/after
 
@@ -51,7 +52,7 @@ custom 6.1.124   /proc/self/ns/ = cgroup ipc mnt net pid pid_for_children
 1. **No resource limits.** Android keeps `cpu`/`cpuset`/`blkio` in cgroup v1, so the v2 root exposes only `pids`. `--memory`/`--cpus` do nothing. Fixing it means fighting `system_server` — not worth it.
 2. **`vfs` storage driver.** overlayfs refuses FBE-encrypted `/data`. Space-hungry and slow — Dokploy + Postgres alone took `/data/docker` from ~6 GB to **67 GB** (162 GB free). Each **container** is also a full copy of its image, so a crash-looping container costs ~1 image per restart (a 4.57 GB Frigate left 5 dead copies). Bounded by Swarm's `--task-history-limit` (default 5), so ~22 GB here rather than runaway — but watch `df -h /data` when a deploy misbehaves.
 3. **Two custom binaries are load-bearing.** Swarm needs a kernel with the IPVS sub-options *and* an `iptables` built with `libxt_ipvs` (Android's lacks it, at `/data/docker/bin`). Both must be redone on any Docker or Android upgrade.
-4. **Bind-mounted volumes** will likely show garbled filenames under FBE. Not yet tested.
+4. **Bind mounts into Android shared storage work.** Tested: `/data/media/0/<dir>` bind-mounted into a container produces files Android sees at `/storage/emulated/0/<dir>`, with group `media_rw` and label `u:object_r:media_rw_data_file:s0` — **filenames are not garbled**. Two caveats: keep the parent's setgid bit (`chown root:media_rw`, `chmod 2770`) since `cp -a` drops it, and MediaStore does not index dockerd-written files without a media scan ([07 §9a](docs/07-dokploy.md#9a-deploying-an-app-through-dokploy--worked-example-frigate)).
 5. **Patched Docker binaries** must be re-patched on upgrade (`scripts/patch-run-paths.py`).
 6. **External display signal is capped at 1920x1080.** The monitor advertises 2560x1600 and 2560x1440 in its EDID, but the link has no DSC (`fec_dsc_not_supported`), so the driver drops every mode above ~205 MHz pixel clock. A cable swap was tested and changed nothing. The 2560x1600 desktop is real workspace, not real sharpness ([08](docs/08-desktop-display.md) §2–4).
 7. **Desktop geometry does not survive a reboot.** `wm size`, `wm density` and the rotation lock are runtime overrides; after a restart the monitor is back to a stretched 16:9 image. The cutout and navigation overlays *do* persist. Not yet folded into `service.sh` ([08](docs/08-desktop-display.md) §7).
