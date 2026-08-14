@@ -42,10 +42,11 @@ Device: virgl (ANGLE (ARM, Mali-G715, OpenGL ES 3.2 v1.r54p1...))
 Accelerated: yes
 ```
 
-**Ceiling:** virgl/ANGLE exposes at most **GL 1.50 / GLES 3.0**. Never set
-`MESA_GL_VERSION_OVERRIDE=4.0` — Mesa then advertises what the backend cannot
-compile and every GTK/Chromium glyph renders as a grey box (tofu), while
-images stay fine. It looks like a font problem; it is a GL problem.
+**Ceiling** (measured with `glxinfo -B`, 2026-08-14): desktop **GL 2.1 /
+GLSL 1.20**, native **GLES 3.1**. Never set `MESA_GL_VERSION_OVERRIDE` —
+Mesa then advertises what the backend cannot compile and every GTK/Chromium
+glyph renders as a grey box (tofu), while images stay fine. It looks like a
+font problem; it is a GL problem.
 
 A Docker desktop *does* work software-rendered (Debian + XFCE was verified
 end-to-end) and is not documented further here; the two traps it exposed are
@@ -134,6 +135,28 @@ Chromium **must** be 133 from TUR, pinned — see §5. The pin lives at
 `$PREFIX/etc/apt/preferences.d/chromium-pin` (`Pin: version 133.*`,
 priority 1001).
 
+Chromium's GPU flags are a needle threaded twice — every launch path must
+carry exactly:
+
+```
+--no-sandbox --disable-dev-shm-usage \
+--use-angle=gl --disable-gpu-rasterization --disable-gpu-compositing
+```
+
+- `--use-angle=gl` + `GALLIUM_DRIVER=virpipe` in the environment → WebGL
+  runs on the real Mali through virgl. **Never `--disable-gpu`**: it kills
+  WebGL outright — the GPU process segfaults (`exit_code=11`, software
+  SwiftShader crash) and game canvases render blank grey while the DOM
+  around them is fine (krunker.io was the reproducer).
+- `--disable-gpu-rasterization --disable-gpu-compositing` → page text stays
+  CPU-rendered; GPU raster through virgl is the tofu bug (§1).
+
+The three `Exec=` lines in `$PREFIX/share/applications/chromium.desktop`
+must carry the same flags, or panel/krunner launches regress — verify with
+`grep '^Exec' $PREFIX/share/applications/chromium.desktop` and re-patch
+after **any** chromium reinstall (dpkg rewrites the file; the env var comes
+free there because Plasma's own environment exports `GALLIUM_DRIVER`).
+
 If a fresh install hits `dpkg` errors on ffmpeg/pipewire with
 `cannot locate symbol` — that is package skew between install batches; the
 fix is Termux's own: `apt-get upgrade -y`.
@@ -204,7 +227,10 @@ load-bearing:
    get a GL context through virgl (`Invalid QOpenGLContext`), and if left to
    fail on its own it half-lives: panel draws, but windows are unmanaged, so
    focus breaks and every keyboard looks dead
-6. **Chromium 133** with `--disable-gpu` and no GL version override
+6. **Chromium 133** with `GALLIUM_DRIVER=virpipe` and the flag needle from
+   §2: `--use-angle=gl` (hardware WebGL) plus `--disable-gpu-rasterization
+   --disable-gpu-compositing` (no tofu) — never `--disable-gpu` (dead WebGL)
+   and no GL version override
 
 Docker, Dokploy, Frigate and Traefik are entirely independent of all of
 this — their boot path is `service.sh` (Magisk), and none of the desktop
@@ -244,9 +270,10 @@ Unpin when termux-x11 ships XI2 keyboard events — test with
 | Component | State |
 |---|---|
 | Desktop | Plasma 6.7.4, native Termux, on the monitor |
-| GPU | `Accelerated: yes` (Mali-G715) for GL apps, ceiling GL 1.50/ES 3.0 |
+| GPU | `Accelerated: yes` (Mali-G715) for GL apps; ceiling GL 2.1/GLSL 1.20, GLES 3.1 |
 | KWin compositing | software (`KWIN_COMPOSE=N`) — cosmetic loss only |
-| Chromium | 133 pinned; software raster (`--disable-gpu`); typing verified via XTEST injection |
+| Chromium | 133 pinned; CPU raster/compositing + hardware WebGL1 (`--use-angle=gl`); typing verified via XTEST injection |
+| WebGL | krunker.io renders (WebGL1, hardware); first heavy load ≈2 min — shaders compile over the vtest socket, a moving spinner is progress |
 | Gboard | default IME restored; char-based input on |
 | Unexpected Keyboard | installed but disabled (`pm uninstall juloo.keyboard2` to remove) |
 | Mouse speed | `settings put system pointer_speed -6` (range -7…7, system-wide) |
@@ -255,7 +282,10 @@ Unpin when termux-x11 ships XI2 keyboard events — test with
 Open items: user-typed Gboard input awaits final confirmation (every
 injected path passes); real Google Chrome exists for ARM64 Linux since
 Aug 2026 but is glibc-only → container-only → no GPU and no reason while
-Chromium works; Widevine DRM is absent from Termux Chromium.
+Chromium works; Widevine DRM is absent from Termux Chromium; **WebGL2 is
+unavailable** — Chromium logs `ES3 is blocklisted/disabled/unsupported by
+driver` because ANGLE-on-GL over virpipe's GL 2.1 cannot emulate ES3; the
+untested candidate is `--use-angle=gles` against Mesa's native GLES 3.1.
 
 The phone runs all of this **plus** the Docker/Frigate stack at load ~3.
 Expect occasional SSH timeouts while the desktop is busy; the session

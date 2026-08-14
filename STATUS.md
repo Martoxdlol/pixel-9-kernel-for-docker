@@ -1,6 +1,6 @@
 # Current status
 
-**Last updated:** 2026-08-14, after standing up a GPU-accelerated Linux desktop (Termux:X11 + virgl + Plasma 6 + Chromium) and running down a Chromium keyboard regression to an XInput2 protocol gap.
+**Last updated:** 2026-08-14, after standing up a GPU-accelerated Linux desktop (Termux:X11 + virgl + Plasma 6 + Chromium), running down a Chromium keyboard regression to an XInput2 protocol gap, and fixing WebGL (krunker.io renders on hardware WebGL1; `--disable-gpu` was segfaulting the GPU process).
 
 **Project goal achieved.** Docker 29.7.2 runs natively on the Pixel 8 with real containers on the phone's own kernel, and is driveable remotely over SSH.
 
@@ -39,6 +39,7 @@
 | **Linux desktop on the monitor** | KDE Plasma 6.7.4 native in Termux via Termux:X11, one-command bring-up (`/data/local/tmp/desktop-start`) ([09](docs/09-termux-desktop.md)) |
 | **GPU acceleration for Linux GL** | `glxinfo`: `virgl (ANGLE (ARM, Mali-G715…))`, `Accelerated: yes` — virgl vtest bridge, no kernel change ([09 §1](docs/09-termux-desktop.md#1-why-termux-and-not-docker)) |
 | **Chromium typing on X11** | Chromium ≥140 reads keyboards via XI2 events termux-x11 never sends (mouse worked, typing dead); pinned to 133 from TUR, typed text verified on screen ([09 §4](docs/09-termux-desktop.md#4-input-what-was-actually-wrong)) |
+| **WebGL in Chromium** | krunker.io canvas renders — hardware WebGL1 via ANGLE over virpipe (`--use-angle=gl`); `--disable-gpu` had been segfaulting the GPU process, leaving canvases blank grey ([09 §2](docs/09-termux-desktop.md#2-one-time-install), [§5](docs/09-termux-desktop.md#5-current-state-limits-rollback)) |
 
 ### The decisive before/after
 
@@ -60,7 +61,7 @@ custom 6.1.124   /proc/self/ns/ = cgroup ipc mnt net pid pid_for_children
 6. **External display signal is capped at 1920x1080.** The monitor advertises 2560x1600 and 2560x1440 in its EDID, but the link has no DSC (`fec_dsc_not_supported`), so the driver drops every mode above ~205 MHz pixel clock. A cable swap was tested and changed nothing. The 2560x1600 desktop is real workspace, not real sharpness ([08](docs/08-desktop-display.md) §2–4).
 7. **Desktop geometry does not survive a reboot.** `wm size`, `wm density` and the rotation lock are runtime overrides; after a restart the monitor is back to a stretched 16:9 image. The cutout and navigation overlays *do* persist. Not yet folded into `service.sh` ([08](docs/08-desktop-display.md) §7).
 8. **Chromium is pinned to 133.** Versions ≥140 read the keyboard via XInput2 key events, which termux-x11 delivers for the pointer only — mouse works, typing is dead. Pin at `$PREFIX/etc/apt/preferences.d/chromium-pin`; unpin only after termux-x11 ships XI2 keyboard events and `xdotool type` lands in a newer Chromium's omnibox ([09 §5](docs/09-termux-desktop.md#5-current-state-limits-rollback)).
-9. **The Linux desktop is not boot-persistent by design.** All of it (X server, virgl, Plasma, Chromium) is user-session software started by `/data/local/tmp/desktop-start` after a reboot; nothing was added to `service.sh`. KWin composites in software; Chromium rasterises in software — GL apps get the GPU, the ceiling is GL 1.50/ES 3.0 ([09](docs/09-termux-desktop.md)).
+9. **The Linux desktop is not boot-persistent by design.** All of it (X server, virgl, Plasma, Chromium) is user-session software started by `/data/local/tmp/desktop-start` after a reboot; nothing was added to `service.sh`. KWin composites in software; Chromium rasterises/composites on CPU but gets hardware WebGL1 through virgl (`--use-angle=gl` — never `--disable-gpu`, it segfaults the GPU process and blanks every game canvas). WebGL2 is unavailable (ANGLE-on-GL over virpipe's GL 2.1 can't emulate ES3; untested candidate `--use-angle=gles` on native GLES 3.1). Measured ceiling: GL 2.1/GLSL 1.20, GLES 3.1 ([09](docs/09-termux-desktop.md)).
 
 ---
 

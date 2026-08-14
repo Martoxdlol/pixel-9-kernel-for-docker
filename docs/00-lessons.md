@@ -752,12 +752,14 @@ Verify by reading back (`--es list dummy`), never by the success reply.
 
 ### K7. A GL version override above the backend ceiling renders tofu
 
-virgl/ANGLE tops out at GL 1.50 / GLES 3.0. `MESA_GL_VERSION_OVERRIDE=4.0`
-makes Mesa advertise what the backend can't compile
-(`GLSL 4.00 is not supported`) and every glyph becomes a grey box while
-images render fine — it presents as a *font* bug. GPU-rasterised text needs
-the GL pipeline; images don't. Remove the override, and for Chromium use
-`--disable-gpu`.
+virgl/ANGLE tops out at desktop GL 2.1 / GLSL 1.20 (GLES 3.1 native).
+`MESA_GL_VERSION_OVERRIDE=4.0` makes Mesa advertise what the backend can't
+compile (`GLSL 4.00 is not supported`) and every glyph becomes a grey box
+while images render fine — it presents as a *font* bug. GPU-rasterised text
+needs the GL pipeline; images don't. Remove the override; for Chromium keep
+raster and compositing on the CPU (`--disable-gpu-rasterization
+--disable-gpu-compositing`) — **not** `--disable-gpu`, which beheads WebGL
+(K11).
 
 ### K8. "Mouse works, typing dead" is a protocol signature
 
@@ -786,6 +788,21 @@ connected to a dead X server instance; `xdpyinfo` succeeding because it opens
 its *own* connection; `xclock` exit 124 read as success when it was a hang.
 The only evidence that survived every one of these was a screenshot
 (`screencap`) — when the deliverable is pixels, verify pixels.
+
+### K11. `--disable-gpu` is not Chromium's safe mode — it beheads WebGL
+
+A blank grey game canvas while the DOM around it renders fine looks like a
+site bug; the log knew better: `GPU process exited unexpectedly:
+exit_code=11`. With `--disable-gpu`, WebGL falls to software and this
+build's SwiftShader segfaults. The working needle: `--use-angle=gl` +
+`GALLIUM_DRIVER=virpipe` hands WebGL the real Mali through virgl, while
+`--disable-gpu-rasterization --disable-gpu-compositing` keeps text CPU-side
+so K7's tofu stays gone. The leftover `ES3 is blocklisted/unsupported` error
+is honest — ANGLE-on-GL over virpipe's GL 2.1 cannot emulate ES3, so WebGL1
+only (untested WebGL2 candidate: `--use-angle=gles` on Mesa's native
+GLES 3.1). Budget ~2 minutes for a heavy game's first load: shaders compile
+over the vtest socket, and an *animating* spinner is progress, not a hang —
+K10 cuts both ways.
 
 ---
 

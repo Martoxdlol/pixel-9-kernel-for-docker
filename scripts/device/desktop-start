@@ -84,13 +84,22 @@ pgrep -x plasmashell >/dev/null 2>&1 || $SU \
 # 5. Chromium. Pinned to 133 (apt pin): >=140 reads the keyboard via XInput2
 #    key events, which termux-x11 never delivers (XI2 is pointer-only here) --
 #    mouse works, typing is stone dead. No MESA_GL_VERSION_OVERRIDE: virgl tops
-#    out at GL 1.50/ES 3.0 and forcing 4.0 turns every glyph into tofu.
-#    --disable-gpu keeps text rendering correct (software raster).
+#    out at GL 3.2/ES 3.0 and forcing 4.0 turns every glyph into tofu.
+#    GPU flags are a needle to thread:
+#      --disable-gpu             -> NO: kills WebGL, GPU process segfaults
+#                                   (exit_code=11), game canvases stay blank
+#      --use-angle=gl            -> WebGL runs on ANGLE over virpipe's real GL
+#      --disable-gpu-rasterization + --disable-gpu-compositing
+#                                -> page text stays CPU-rendered (no tofu)
+#    WebGL2 is still unavailable (ANGLE needs GL 4.x to emulate ES3); WebGL1
+#    is hardware. First heavy-WebGL load takes ~2 min: shaders compile over
+#    the vtest socket -- a live spinner is loading, not stuck.
 pgrep -x chrome >/dev/null 2>&1 || $SU \
   "export PREFIX=$P HOME=$H TMPDIR=$T PATH=$P/bin LD_LIBRARY_PATH=$P/lib \
-   DISPLAY=:0 XDG_RUNTIME_DIR=$T LANG=en_US.UTF-8; \
+   DISPLAY=:0 XDG_RUNTIME_DIR=$T LANG=en_US.UTF-8 GALLIUM_DRIVER=virpipe; \
    nohup setsid $P/bin/chromium-browser --no-sandbox --disable-dev-shm-usage \
-     --disable-gpu > $T/chromium.log 2>&1 &"
+     --use-angle=gl --disable-gpu-rasterization --disable-gpu-compositing \
+     > $T/chromium.log 2>&1 &"
 
 # 6. Raise the display (RunCommandService brings Termux forward, not the X11
 #    surface -- they are different apps).
