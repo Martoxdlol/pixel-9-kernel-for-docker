@@ -1,0 +1,104 @@
+#!/system/bin/sh
+# Bring up the Linux desktop (Termux:X11 + virgl GPU bridge + Plasma 6 + Chromium)
+# on the external monitor. Idempotent: safe to re-run; starts only what is down.
+#
+# Install:  cat scripts/device/desktop-start | ssh pixelphone 'cat > /data/local/tmp/desktop-start; chmod 755 /data/local/tmp/desktop-start'
+# Run:      ssh pixelphone /data/local/tmp/desktop-start
+#
+# Every rule below was paid for; see docs/09-termux-desktop.md and 00-lessons §K.
+
+P=/data/data/com.termux/files/usr
+T=$P/tmp
+H=/data/data/com.termux/files/home
+# Termux's uid, plus supplementary group 3003 (inet) -- without it, no network.
+SU="/debug_ramdisk/su -g 10297 -G 3003 10297 -c"
+
+# 0. Screen must be awake. A dozing device counts as "background" and Android
+#    refuses Termux its startService() call -- the app dies on launch with
+#    BackgroundServiceStartNotAllowedException.
+input keyevent KEYCODE_WAKEUP; sleep 2
+
+# device_config does NOT survive reboot -- re-apply the phantom-process fix
+# every boot or Android starts culling desktop processes.
+settings put global settings_enable_monitor_phantom_procs false
+device_config put activity_manager max_phantom_processes 2147483647 2>/dev/null
+
+# 1. Termux app FIRST -- but ONLY if it is not already running. Starting it
+#    wipes $TMPDIR, silently destroying every socket in there (X, virgl); an
+#    unconditional start here once broke a healthy session's GL socket.
+#    toybox ps NAME is the nice-name: the app is "com.termux", the X server is
+#    "termux-x11 com.termux.x11 :0" -- match fields exactly, never grep.
+if ! ps -A -o NAME 2>/dev/null | grep -qx com.termux; then
+  am start -n com.termux/.app.TermuxActivity >/dev/null 2>&1; sleep 6
+fi
+mkdir -p $T; chown 10297:10297 $T; chmod 700 $T
+
+# 2. X server -- via RunCommandService ONLY. app_process exits 0 with no output
+#    under Magisk su (wrong context, even for --help); the loader works only in
+#    the real app context. Needs allow-external-apps=true in
+#    ~/.termux/termux.properties and the RUN_COMMAND permission granted.
+#    Detect by PROCESS, not by socket: the server also owns an abstract socket
+#    (@.../X0), so it survives -- and keeps serving clients -- after a tmp wipe
+#    deletes the filesystem one.
+x_up() { ps -A -o PID,NAME 2>/dev/null | awk '$2=="termux-x11"{f=1} END{exit !f}'; }
+if ! x_up; then
+  am startservice --user 0 -n com.termux/com.termux.app.RunCommandService \
+    -a com.termux.RUN_COMMAND \
+    --es com.termux.RUN_COMMAND_PATH $P/bin/termux-x11 \
+    --esa com.termux.RUN_COMMAND_ARGUMENTS ":0" \
+    --ez com.termux.RUN_COMMAND_BACKGROUND true >/dev/null 2>&1
+  sleep 10
+fi
+
+# 3. virgl GPU bridge -- AFTER any tmp wipe. Do NOT export Termux's
+#    LD_LIBRARY_PATH here: its liblzma shadows the system one, libunwindstack
+#    fails on Xzs_Construct, libEGL.so never loads, and the server then accepts
+#    GL clients only to drop them (ECONNRESET). A healthy log shows client
+#    connect/disconnect lines and ANGLE noise; the fatal signature is
+#    "Couldn't open libEGL.so".
+#    comm is truncated to 15 chars: match virgl_test_serv, never the full name.
+#    virgl's socket is filesystem-only: if a tmp wipe removed it, the surviving
+#    process is unreachable by new clients -- kill and restart it.
+if pgrep -x virgl_test_serv >/dev/null 2>&1 && [ ! -S $T/.virgl_test ]; then
+  pkill -x virgl_test_serv; sleep 2
+fi
+pgrep -x virgl_test_serv >/dev/null 2>&1 || $SU \
+  "export PREFIX=$P TMPDIR=$T PATH=$P/bin:/system/bin; unset LD_LIBRARY_PATH; \
+   nohup setsid $P/bin/virgl_test_server_android --multi-clients --angle-gl > $T/virgl.log 2>&1 &"
+sleep 3
+
+# 4. Plasma 6 + KWin. KWIN_COMPOSE=N is required: the compositor cannot get a
+#    GL context through virgl (Invalid QOpenGLContext::globalShareContext) and
+#    a half-alive KWin leaves windows unmanaged -- focus breaks and every
+#    keyboard looks dead. Apps still get the GPU; only compositing is software.
+pgrep -x plasmashell >/dev/null 2>&1 || $SU \
+  "export PREFIX=$P HOME=$H TMPDIR=$T PATH=$P/bin LD_LIBRARY_PATH=$P/lib DISPLAY=:0 \
+   GALLIUM_DRIVER=virpipe XDG_RUNTIME_DIR=$T XDG_DATA_DIRS=$P/share \
+   QT_QPA_PLATFORM=xcb LANG=en_US.UTF-8; \
+   eval \$(dbus-launch --sh-syntax); \
+   nohup setsid $P/bin/startplasma-x11 > $T/plasma.log 2>&1 & \
+   sleep 20; \
+   export KWIN_COMPOSE=N; \
+   nohup setsid $P/bin/kwin_x11 --replace > $T/kwin.log 2>&1 &"
+
+# 5. Chromium. Pinned to 133 (apt pin): >=140 reads the keyboard via XInput2
+#    key events, which termux-x11 never delivers (XI2 is pointer-only here) --
+#    mouse works, typing is stone dead. No MESA_GL_VERSION_OVERRIDE: virgl tops
+#    out at GL 1.50/ES 3.0 and forcing 4.0 turns every glyph into tofu.
+#    --disable-gpu keeps text rendering correct (software raster).
+pgrep -x chrome >/dev/null 2>&1 || $SU \
+  "export PREFIX=$P HOME=$H TMPDIR=$T PATH=$P/bin LD_LIBRARY_PATH=$P/lib \
+   DISPLAY=:0 XDG_RUNTIME_DIR=$T LANG=en_US.UTF-8; \
+   nohup setsid $P/bin/chromium-browser --no-sandbox --disable-dev-shm-usage \
+     --disable-gpu > $T/chromium.log 2>&1 &"
+
+# 6. Raise the display (RunCommandService brings Termux forward, not the X11
+#    surface -- they are different apps).
+sleep 8
+am start -n com.termux.x11/.MainActivity >/dev/null 2>&1
+
+echo "X:      $(x_up && echo UP || echo DOWN)"
+echo "virgl:  $(pgrep -x virgl_test_serv >/dev/null && [ -S $T/.virgl_test ] && echo UP || echo DOWN)"
+echo "plasma: $(pgrep -x plasmashell   >/dev/null && echo UP || echo DOWN)"
+echo "kwin:   $(pgrep -x kwin_x11     >/dev/null && echo UP || echo DOWN)"
+echo "chrome: $(pgrep -x chrome       >/dev/null && echo UP || echo DOWN)"

@@ -698,6 +698,97 @@ Without checking, this would have been recorded as a self-inflicted bug.
 
 ---
 
+## K. A Linux desktop in Termux (X11, GPU, input)
+
+### K1. The ABI wall decides where the GPU lives
+
+The Mali blob is a Bionic library; a glibc container can never `dlopen` it —
+that is an ABI wall, not permissions (`/dev/mali0` is world-writable). So the
+GPU belongs to whatever runs as a **native Android process**: Termux got
+`Accelerated: yes` through virgl/ANGLE, Docker never can without a patched
+Mesa. Pick the runtime by asking *which libc can load the driver*, not which
+environment is nicer.
+
+### K2. Mesa deadlocks when the Vulkan loader finds zero ICDs
+
+In a container with `libvulkan` but no ICD installed, Mesa's zink probe makes
+the Vulkan loader deadlock in a single-thread futex — every GTK/GL app hangs
+**silently**, no stderr, while `xclock`/`xeyes` (no GL) run fine. It reads as
+"GTK is broken", and only an strace showing `.../vulkan/icd.d` enumeration
+followed by `futex(...)` gives it away. Fix: delete `zink_dri.so` and
+`libvulkan.so.1*` from the image.
+
+### K3. Exporting Termux's `LD_LIBRARY_PATH` poisons system libraries
+
+Termux's `liblzma` shadows the system one; `libunwindstack` then fails to
+resolve `Xzs_Construct`, `libEGL.so` never loads, and the virgl server runs
+*apparently healthy* — socket up, log empty — while dropping every GL client
+with `ECONNRESET`. For any process that must load `/system` libraries,
+`unset LD_LIBRARY_PATH`. The failure hides on the server side; the client
+error says nothing about the cause.
+
+### K4. `app_process` under the wrong context exits 0, silently
+
+Termux:X11's loader run via Magisk `su` produces no output, no error, exit 0
+— even for `--help`. Only Termux's `RunCommandService` (real app context,
+`allow-external-apps=true` + `RUN_COMMAND` permission) works. When a binary
+does absolutely nothing, suspect *who is running it* before *what it does*.
+(Same family as I4: success signals that signal nothing.)
+
+### K5. Termux wipes `$TMPDIR` on app start — start order is load-bearing
+
+Sockets created before the Termux app launches are silently destroyed by its
+tmp-wipe. Order: Termux app → X server → virgl → desktop. Related:
+`am force-stop com.termux.x11` kills the X server too (same package) — to
+bounce only the frontend, kill the activity PID.
+
+### K6. SharedPreferences rewrites your XML edits; the broadcast lies by type
+
+Editing an Android app's `shared_prefs/*.xml` on disk gets reverted from the
+in-memory cache — it *looks* applied until the app syncs. Termux:X11's real
+API is the `LoriePreferences$Receiver` broadcast, and there `--ez` (boolean)
+replies `"Done"` while changing **nothing**; only `--es name value` applies.
+Verify by reading back (`--es list dummy`), never by the success reply.
+
+### K7. A GL version override above the backend ceiling renders tofu
+
+virgl/ANGLE tops out at GL 1.50 / GLES 3.0. `MESA_GL_VERSION_OVERRIDE=4.0`
+makes Mesa advertise what the backend can't compile
+(`GLSL 4.00 is not supported`) and every glyph becomes a grey box while
+images render fine — it presents as a *font* bug. GPU-rasterised text needs
+the GL pipeline; images don't. Remove the override, and for Chromium use
+`--disable-gpu`.
+
+### K8. "Mouse works, typing dead" is a protocol signature
+
+Chromium ≥140 reads keyboards via XInput2 key events; termux-x11 sends XI2
+for the **pointer only**. GTK/Qt/xev use core key events — all fine. So:
+clicks work everywhere, typing fails in exactly one app family → suspect the
+input *protocol*, not focus or the IME. The matrix that isolates it in four
+commands: `input text` (Android-side) and `xdotool type` (X-side, XTEST)
+against xev (core), a GTK app, a Qt app, and the suspect. Fix here: Chromium
+133 (pre-migration) from TUR, apt-pinned.
+
+### K9. Fifteen characters of `comm` will sabotage your guards
+
+`pgrep -x virgl_test_server_android` never matches — the kernel truncates
+`comm` to 15 chars (`virgl_test_serv`). A guard that can never fire spawned
+five duplicate GPU servers without one error. The reverse bit too: Chromium's
+processes are named `chrome`, so counting `chromium` reported a running
+browser as dead — twice. Check `ps -o comm` output before writing any
+name-based guard. (Extends H4/F11.)
+
+### K10. Processes running ≠ pixels on screen
+
+Three separate times a "working" desktop was declared from process lists and
+tool exit codes while the monitor showed black: XFCE processes alive but
+connected to a dead X server instance; `xdpyinfo` succeeding because it opens
+its *own* connection; `xclock` exit 124 read as success when it was a hang.
+The only evidence that survived every one of these was a screenshot
+(`screencap`) — when the deliverable is pixels, verify pixels.
+
+---
+
 ## J. What was cheap and what was expensive
 
 | Phase | Wall time | Note |

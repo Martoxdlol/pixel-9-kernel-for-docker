@@ -1,6 +1,6 @@
 # Current status
 
-**Last updated:** 2026-08-13, after getting Frigate recording to Android shared storage — which also settled whether bind mounts survive FBE (they do).
+**Last updated:** 2026-08-14, after standing up a GPU-accelerated Linux desktop (Termux:X11 + virgl + Plasma 6 + Chromium) and running down a Chromium keyboard regression to an XInput2 protocol gap.
 
 **Project goal achieved.** Docker 29.7.2 runs natively on the Pixel 8 with real containers on the phone's own kernel, and is driveable remotely over SSH.
 
@@ -36,6 +36,9 @@
 | **First app deployed** | Frigate 0.17 `healthy`, UI 200 on :5000 and :8971 — needed a `/config` volume ([07 §9a](docs/07-dokploy.md#9a-deploying-an-app-through-dokploy--worked-example-frigate)) |
 | **Desktop mode on external monitor** | 2560x1600 workspace, correct aspect, cutout hidden, 3-button nav ([08](docs/08-desktop-display.md)) |
 | **Recording to Android storage** | Frigate writes to `/storage/emulated/0/Frigate/recordings/…` via a bind mount of `/data/media/0/Frigate` — visible in Android, filenames intact, correct `media_rw` label ([07 §9a](docs/07-dokploy.md#9a-deploying-an-app-through-dokploy--worked-example-frigate)) |
+| **Linux desktop on the monitor** | KDE Plasma 6.7.4 native in Termux via Termux:X11, one-command bring-up (`/data/local/tmp/desktop-start`) ([09](docs/09-termux-desktop.md)) |
+| **GPU acceleration for Linux GL** | `glxinfo`: `virgl (ANGLE (ARM, Mali-G715…))`, `Accelerated: yes` — virgl vtest bridge, no kernel change ([09 §1](docs/09-termux-desktop.md#1-why-termux-and-not-docker)) |
+| **Chromium typing on X11** | Chromium ≥140 reads keyboards via XI2 events termux-x11 never sends (mouse worked, typing dead); pinned to 133 from TUR, typed text verified on screen ([09 §4](docs/09-termux-desktop.md#4-input-what-was-actually-wrong)) |
 
 ### The decisive before/after
 
@@ -56,6 +59,8 @@ custom 6.1.124   /proc/self/ns/ = cgroup ipc mnt net pid pid_for_children
 5. **Patched Docker binaries** must be re-patched on upgrade (`scripts/patch-run-paths.py`).
 6. **External display signal is capped at 1920x1080.** The monitor advertises 2560x1600 and 2560x1440 in its EDID, but the link has no DSC (`fec_dsc_not_supported`), so the driver drops every mode above ~205 MHz pixel clock. A cable swap was tested and changed nothing. The 2560x1600 desktop is real workspace, not real sharpness ([08](docs/08-desktop-display.md) §2–4).
 7. **Desktop geometry does not survive a reboot.** `wm size`, `wm density` and the rotation lock are runtime overrides; after a restart the monitor is back to a stretched 16:9 image. The cutout and navigation overlays *do* persist. Not yet folded into `service.sh` ([08](docs/08-desktop-display.md) §7).
+8. **Chromium is pinned to 133.** Versions ≥140 read the keyboard via XInput2 key events, which termux-x11 delivers for the pointer only — mouse works, typing is dead. Pin at `$PREFIX/etc/apt/preferences.d/chromium-pin`; unpin only after termux-x11 ships XI2 keyboard events and `xdotool type` lands in a newer Chromium's omnibox ([09 §5](docs/09-termux-desktop.md#5-current-state-limits-rollback)).
+9. **The Linux desktop is not boot-persistent by design.** All of it (X server, virgl, Plasma, Chromium) is user-session software started by `/data/local/tmp/desktop-start` after a reboot; nothing was added to `service.sh`. KWin composites in software; Chromium rasterises in software — GL apps get the GPU, the ceiling is GL 1.50/ES 3.0 ([09](docs/09-termux-desktop.md)).
 
 ---
 
@@ -88,6 +93,8 @@ custom 6.1.124   /proc/self/ns/ = cgroup ipc mnt net pid pid_for_children
 | External monitor | ViewSonic **TD1656-2K**, native 2560x1600 (16:10), USB-C DP alt mode |
 | Desktop geometry | display 0 override `1600x2560` natural → **2560x1600** landscape, density 240, rotation locked |
 | External frames | logical `1920x1200`, physical `1920x1080` — the 0.9 squish that cancels the panel's 1.111 stretch |
+| Termux prefix | `/data/data/com.termux/files/usr` (uid 10297; run commands via `/data/local/tmp/tmx`, root apt is refused) |
+| Linux desktop | Plasma 6.7.4 + Chromium 133 (pinned); bring-up `/data/local/tmp/desktop-start` (repo: `scripts/device/desktop-start`), logs in `$PREFIX/tmp/*.log` |
 
 ### Quick health check
 
@@ -101,6 +108,9 @@ adb shell /debug_ramdisk/su -c 'getenforce; pgrep -x dockerd >/dev/null && echo 
 curl -s -o /dev/null -w 'traefik=%{http_code}\n' http://192.168.68.67:80/    # 404 = healthy
 curl -s -o /dev/null -w 'dokploy=%{http_code}\n' http://192.168.68.67:3000/  # 200
 ssh pixelphone 'docker ps --format "{{.Names}}\t{{.Status}}"'                # nothing missing?
+
+# Linux desktop (independent of Docker) -- five UP lines, or run it to repair
+ssh pixelphone /data/local/tmp/desktop-start
 ```
 
 Traefik answering **404** on a bare `/` is correct — it is up with no route
