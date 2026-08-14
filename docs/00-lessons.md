@@ -804,6 +804,14 @@ GLES 3.1). Budget ~2 minutes for a heavy game's first load: shaders compile
 over the vtest socket, and an *animating* spinner is progress, not a hang —
 K10 cuts both ways.
 
+How the flag got there is its own lesson: it was the biggest hammer within
+reach during an unrelated emergency (the keyboard crisis — the bar that day
+was "text renders and typing works"), and nobody asked what else it turned
+off. A kill-switch applied under pressure needs its cost written down *at
+the time*, because the amputated feature stays invisible until someone
+opens the first page that needs it — and by then it looks like a site bug,
+in a project whose entire point was the GPU.
+
 ---
 
 ## J. What was cheap and what was expensive
