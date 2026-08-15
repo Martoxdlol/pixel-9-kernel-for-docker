@@ -101,8 +101,19 @@ settings put global settings_enable_monitor_phantom_procs false
 device_config put activity_manager max_phantom_processes 2147483647
 ```
 
-`settings` persists across reboots; **`device_config` does not** —
-`desktop-start` re-applies it.
+`settings` persists across reboots. **`device_config` does not persist at
+all** — it was found back at `null` after ~43 h of uptime *with no reboot*,
+because DeviceConfig is server-synced (Phenotype) and any sync resets it.
+When it reverts the phantom-process killer returns and starts culling the
+desktop. `desktop-start` re-applies it on every run, so a session that dies
+for no visible reason is worth checking against:
+
+```bash
+ssh pixelphone 'device_config get activity_manager max_phantom_processes'
+```
+
+`null` means the guard is gone. Re-running `desktop-start` restores both the
+guard and the session.
 
 ### 2.3 Running Termux commands as root: the `tmx` wrapper
 
@@ -200,7 +211,9 @@ Three traps, all verified the hard way:
 Everything below survives a reboot: packages, the apt pin, `settings`
 globals, Termux:X11 preferences, granted permissions, launcher patches.
 What does not: every process, every socket in `$PREFIX/tmp`, and
-`device_config`. So after a reboot (or whenever the desktop is gone):
+`device_config` — the last of which can lapse *without* a reboot (§2.2),
+taking the running session with it. So after a reboot, **or any time the
+desktop is gone**:
 
 ```bash
 ssh pixelphone /data/local/tmp/desktop-start

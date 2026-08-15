@@ -812,6 +812,32 @@ the time*, because the amputated feature stays invisible until someone
 opens the first page that needs it — and by then it looks like a site bug,
 in a project whose entire point was the GPU.
 
+### K12. `device_config` is a synced cache, not a setting
+
+`device_config put activity_manager max_phantom_processes …` was found back
+at `null` after ~43 h **with no reboot** — DeviceConfig is server-synced
+(Phenotype), so any sync silently discards local writes. The consequence is
+delayed and looks unrelated: the phantom-process killer returns and culls a
+long-running desktop hours later, with the logcat evidence already rotated
+away. `settings put global` (a real persisted setting) survived the same
+window untouched. Treat `device_config` as a *hint with a lifetime*: never a
+prerequisite you set once, always something re-applied at session start —
+and the first thing to check when a session dies for no visible reason.
+(Same family as I3: a "persistent" setting that quietly isn't.)
+
+### K13. A cached process satisfies a process check but not a foreground rule
+
+`desktop-start` skipped launching Termux whenever a `com.termux` process
+existed — reasonable, since starting it wipes `$TMPDIR`. But Android keeps
+*cached* background processes: the PID was there while the app was invisible,
+so `RunCommandService` was refused (background-start restriction, K4) and the
+X server silently never launched. Recovery printed `X: DOWN` with no error
+anywhere to explain it. **A PID says nothing about whether the app may start
+a service.** Gate such a step on the thing actually needed — here "is X
+down?" — instead of a proxy; that also made the wipe harmless, because a dead
+X has no socket left to lose. Third variant of one family: K9 (name
+matching), K10 (processes ≠ pixels), K13 (process ≠ state).
+
 ---
 
 ## J. What was cheap and what was expensive

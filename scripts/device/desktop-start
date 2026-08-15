@@ -18,17 +18,30 @@ SU="/debug_ramdisk/su -g 10297 -G 3003 10297 -c"
 #    BackgroundServiceStartNotAllowedException.
 input keyevent KEYCODE_WAKEUP; sleep 2
 
-# device_config does NOT survive reboot -- re-apply the phantom-process fix
-# every boot or Android starts culling desktop processes.
+# The `settings` global persists; `device_config` does NOT -- and not only
+# across reboots: it was observed back to null after ~43 h of uptime with no
+# reboot, because DeviceConfig is server-synced (Phenotype) and any sync
+# resets it. When it reverts, the phantom-process killer returns and culls
+# the desktop out from under you. Re-applied on every run; if a long-lived
+# session dies for no visible reason, check this first.
 settings put global settings_enable_monitor_phantom_procs false
 device_config put activity_manager max_phantom_processes 2147483647 2>/dev/null
 
-# 1. Termux app FIRST -- but ONLY if it is not already running. Starting it
-#    wipes $TMPDIR, silently destroying every socket in there (X, virgl); an
-#    unconditional start here once broke a healthy session's GL socket.
-#    toybox ps NAME is the nice-name: the app is "com.termux", the X server is
-#    "termux-x11 com.termux.x11 :0" -- match fields exactly, never grep.
-if ! ps -A -o NAME 2>/dev/null | grep -qx com.termux; then
+# Detect the X server by PROCESS, not by socket: it also owns an abstract
+# socket (@.../X0), so it survives -- and keeps serving clients -- after a tmp
+# wipe deletes the filesystem one. toybox ps NAME is the nice-name: the app is
+# "com.termux", the X server is "termux-x11 com.termux.x11 :0" -- match fields
+# exactly, never grep.
+x_up() { ps -A -o PID,NAME 2>/dev/null | awk '$2=="termux-x11"{f=1} END{exit !f}'; }
+
+# 1. Termux must be in the FOREGROUND before step 2: RunCommandService is a
+#    background-start, and Android refuses it unless the app is visible -- a
+#    cached background com.termux process is NOT enough (that guard shipped
+#    once and made recovery silently no-op: X stayed down, no error anywhere).
+#    Gate on X being down rather than on Termux's process, because that is
+#    exactly the case where the resulting $TMPDIR wipe costs nothing: there is
+#    no X socket left to lose, and virgl's is re-created in step 3.
+if ! x_up; then
   am start -n com.termux/.app.TermuxActivity >/dev/null 2>&1; sleep 6
 fi
 mkdir -p $T; chown 10297:10297 $T; chmod 700 $T
@@ -37,10 +50,6 @@ mkdir -p $T; chown 10297:10297 $T; chmod 700 $T
 #    under Magisk su (wrong context, even for --help); the loader works only in
 #    the real app context. Needs allow-external-apps=true in
 #    ~/.termux/termux.properties and the RUN_COMMAND permission granted.
-#    Detect by PROCESS, not by socket: the server also owns an abstract socket
-#    (@.../X0), so it survives -- and keeps serving clients -- after a tmp wipe
-#    deletes the filesystem one.
-x_up() { ps -A -o PID,NAME 2>/dev/null | awk '$2=="termux-x11"{f=1} END{exit !f}'; }
 if ! x_up; then
   am startservice --user 0 -n com.termux/com.termux.app.RunCommandService \
     -a com.termux.RUN_COMMAND \
