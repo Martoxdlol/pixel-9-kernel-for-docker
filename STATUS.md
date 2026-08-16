@@ -1,6 +1,6 @@
 # Current status
 
-**Last updated:** 2026-08-14, after standing up a GPU-accelerated Linux desktop (Termux:X11 + virgl + Plasma 6 + Chromium), running down a Chromium keyboard regression to an XInput2 protocol gap, and fixing WebGL (krunker.io renders on hardware WebGL1; `--disable-gpu` was segfaulting the GPU process).
+**Last updated:** 2026-08-16, after publishing Frigate to the internet through a Cloudflare Tunnel — no port forwarding, authenticated origin only, and one Android trap on the way (a container running as a non-root uid has no network at all).
 
 **Project goal achieved.** Docker 29.7.2 runs natively on the Pixel 8 with real containers on the phone's own kernel, and is driveable remotely over SSH.
 
@@ -39,6 +39,8 @@
 | **Linux desktop on the monitor** | KDE Plasma 6.7.4 native in Termux via Termux:X11, one-command bring-up (`/data/local/tmp/desktop-start`) ([09](docs/09-termux-desktop.md)) |
 | **GPU acceleration for Linux GL** | `glxinfo`: `virgl (ANGLE (ARM, Mali-G715…))`, `Accelerated: yes` — virgl vtest bridge, no kernel change ([09 §1](docs/09-termux-desktop.md#1-why-termux-and-not-docker)) |
 | **Chromium typing on X11** | Chromium ≥140 reads keyboards via XI2 events termux-x11 never sends (mouse worked, typing dead); pinned to 133 from TUR, typed text verified on screen ([09 §4](docs/09-termux-desktop.md#4-input-what-was-actually-wrong)) |
+| **Frigate published to the internet** | Cloudflare Tunnel, `cloudflared` container dialling out over QUIC (4 connections) — no port forwarding, no inbound listener. Origin is Frigate's **authenticated** `:8971` only; from outside, `/` → 200 and `/api/config` → **401** ([10](docs/10-cloudflare-tunnel.md)) |
+| **Non-root containers on Android** | measured: uid 65532 has **no** network on host *or* bridge networking, `--group-add 3003` does not help, uid 0 works — `--user 0:0` required for distroless images ([lessons F14](docs/00-lessons.md)) |
 | **WebGL in Chromium** | krunker.io canvas renders — hardware WebGL1 via ANGLE over virpipe (`--use-angle=gl`); `--disable-gpu` had been segfaulting the GPU process, leaving canvases blank grey ([09 §2](docs/09-termux-desktop.md#2-one-time-install), [§5](docs/09-termux-desktop.md#5-current-state-limits-rollback)) |
 
 ### The decisive before/after
@@ -62,6 +64,8 @@ custom 6.1.124   /proc/self/ns/ = cgroup ipc mnt net pid pid_for_children
 7. **Desktop geometry does not survive a reboot.** `wm size`, `wm density` and the rotation lock are runtime overrides; after a restart the monitor is back to a stretched 16:9 image. The cutout and navigation overlays *do* persist. Not yet folded into `service.sh` ([08](docs/08-desktop-display.md) §7).
 8. **Chromium is pinned to 133.** Versions ≥140 read the keyboard via XInput2 key events, which termux-x11 delivers for the pointer only — mouse works, typing is dead. Pin at `$PREFIX/etc/apt/preferences.d/chromium-pin`; unpin only after termux-x11 ships XI2 keyboard events and `xdotool type` lands in a newer Chromium's omnibox ([09 §5](docs/09-termux-desktop.md#5-current-state-limits-rollback)).
 9. **The Linux desktop is not persistent — and not only across reboots.** All of it (X server, virgl, Plasma, Chromium) is user-session software started by `/data/local/tmp/desktop-start`; nothing was added to `service.sh`. It also **dies on its own over long uptimes**: `device_config max_phantom_processes` is server-synced and reverts to `null` without a reboot (observed after ~43 h), which lets Android's phantom-process killer cull the session. Re-running `desktop-start` restores both the guard and the desktop ([09 §2.2](docs/09-termux-desktop.md#2-one-time-install), [lessons K12](docs/00-lessons.md)). KWin composites in software; Chromium rasterises/composites on CPU but gets hardware WebGL1 through virgl (`--use-angle=gl` — never `--disable-gpu`, it segfaults the GPU process and blanks every game canvas). WebGL2 is unavailable (ANGLE-on-GL over virpipe's GL 2.1 can't emulate ES3; untested candidate `--use-angle=gles` on native GLES 3.1). Measured ceiling: GL 2.1/GLSL 1.20, GLES 3.1 ([09](docs/09-termux-desktop.md)).
+
+10. **The Cloudflare Tunnel is HTTP-only, and its persistence is unproven.** WebRTC (8555/UDP) and RTSP (8554) do not travel over it, so remote live view falls back to MSE/jsmpeg over WebSocket. The `cloudflared` container carries `--restart unless-stopped`, but that has **not** been through a reboot yet on this device — check it after the next one. Frigate's own login is currently the only gate on the public hostname; a Cloudflare Access policy in front of it is the obvious hardening and is not yet in place ([10](docs/10-cloudflare-tunnel.md)).
 
 ---
 
@@ -96,6 +100,7 @@ custom 6.1.124   /proc/self/ns/ = cgroup ipc mnt net pid pid_for_children
 | External frames | logical `1920x1200`, physical `1920x1080` — the 0.9 squish that cancels the panel's 1.111 stretch |
 | Termux prefix | `/data/data/com.termux/files/usr` (uid 10297; run commands via `/data/local/tmp/tmx`, root apt is refused) |
 | Linux desktop | Plasma 6.7.4 + Chromium 133 (pinned); bring-up `/data/local/tmp/desktop-start` (repo: `scripts/device/desktop-start`), logs in `$PREFIX/tmp/*.log` |
+| Public access | Cloudflare Tunnel `frigate-home-pixel`, container `cloudflared` (`--net=host --user 0:0`), metrics `http://127.0.0.1:20241/ready`. Hostname and tunnel token deliberately not recorded here — **this repo is public** ([10](docs/10-cloudflare-tunnel.md)) |
 
 ### Quick health check
 
@@ -112,7 +117,16 @@ ssh pixelphone 'docker ps --format "{{.Names}}\t{{.Status}}"'                # n
 
 # Linux desktop (independent of Docker) -- five UP lines, or run it to repair
 ssh pixelphone /data/local/tmp/desktop-start
+
+# Cloudflare Tunnel: connector ready, and the public side still authenticating
+ssh pixelphone 'docker logs --tail 3 cloudflared 2>&1'                       # "Registered tunnel connection"
+curl -s -o /dev/null -w 'public=%{http_code}\n' https://<hostname>/          # 200
+curl -s -o /dev/null -w 'authwall=%{http_code}\n' https://<hostname>/api/config  # 401 -- never 200
 ```
+
+`authwall` returning **200** would mean the tunnel is pointed at Frigate's
+unauthenticated port 5000 instead of 8971, i.e. the cameras are public. Treat
+that as an incident, not a config drift.
 
 Traefik answering **404** on a bare `/` is correct — it is up with no route
 matching a request that carries no `Host` header. Connection-refused is failure.

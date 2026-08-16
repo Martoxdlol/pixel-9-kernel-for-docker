@@ -29,6 +29,8 @@ PID1=sh kernel=6.1.124-android14-11
 | **Docker Swarm** (overlay networks, services, **working VIPs**) | ✅ [docs/07-dokploy.md](docs/07-dokploy.md) §7 |
 | **Dokploy PaaS** at `:3000` | ✅ [docs/07-dokploy.md](docs/07-dokploy.md) |
 | **Desktop mode on an external monitor** (2560x1600, correct geometry) | ✅ [docs/08-desktop-display.md](docs/08-desktop-display.md) — output signal capped at 1080p by the link |
+| **Linux desktop in Termux** (Plasma 6, virgl GPU bridge, hardware WebGL) | ✅ [docs/09-termux-desktop.md](docs/09-termux-desktop.md) |
+| **Frigate reachable from the internet** (Cloudflare Tunnel, no port forwarding) | ✅ [docs/10-cloudflare-tunnel.md](docs/10-cloudflare-tunnel.md) — authenticated UI only, no inbound ports |
 
 Real containerization, proven: container `PID 1 = sh` in `pid:[4026536998]` vs host `init` in `pid:[4026531836]`, both on the phone's own kernel.
 

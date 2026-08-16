@@ -473,6 +473,37 @@ An early boot script came out as `[ \"$(getprop sys.boot_completed)\" = 1 ]` wit
 
 Reusing coordinates from an earlier screen turned on Magisk's "Restrict root capabilities" — the Magisk settings screen has no bottom navigation bar, so a tap aimed at a tab landed on a toggle. Screenshot, locate, tap, then screenshot again to confirm. Better still, hand GUI steps to the human.
 
+### F14. ⚠️ A container that does not run as root has no network on Android
+
+`cloudflare/cloudflared` is distroless and runs as uid 65532. Every outbound
+packet died at `send`, and the error reads like a broken resolver:
+
+```
+ERR edge discovery: error looking up Cloudflare edge IPs: the DNS query failed
+    error="lookup _v2-origintunneld._tcp.argotunnel.com on 1.1.1.1:53:
+    write udp 192.168.68.67:39168->1.1.1.1:53: write: operation not permitted"
+```
+
+It is not DNS. Android gates outbound traffic **per UID**, and a UID that
+belongs to no Android app is refused. Measured with `nslookup cloudflare.com
+1.1.1.1` inside `alpine`:
+
+| container UID | extra groups | `--net=host` | default bridge |
+|---|---|---|---|
+| 65532 (image default) | — | **FAIL** | **FAIL** |
+| 65532 | `--group-add 3003` (`AID_INET`) | **FAIL** | — |
+| 10297 (Termux's app uid) | — | OK | — |
+| 0 | — | OK | OK |
+
+Two non-obvious results. **`--group-add 3003` does not help**, even though
+granting the `inet` group is exactly what makes an Android-side `su` command
+work (`/debug_ramdisk/su -g 10297 -G 3003 …` in `desktop-start`) — the two paths
+are gated differently, so the habit transfers wrongly. And **the bridge network
+is not an escape hatch**: NAT does not launder the socket's UID.
+
+Fix: `--user 0:0`. Worth checking against any distroless or hardened image —
+they are increasingly non-root by default, and the failure never says "uid".
+
 ---
 
 ## G. Cross-compiling for Android (Dropbear/SSH)
